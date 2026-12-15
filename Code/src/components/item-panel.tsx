@@ -1,6 +1,6 @@
 "use client";
 
-import { KeyboardEvent, type DragEvent, type FocusEvent, type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { KeyboardEvent, memo, type DragEvent, type FocusEvent, type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { ClipboardPaste, Copy, Pencil, Plus, Redo2, Save, Scissors, Search, Trash2, Undo2, Upload } from "lucide-react";
 import { ItemHealth, ItemRiskStatus, ItemStatus, ItemPriority } from "@/domain/enums";
@@ -13,11 +13,11 @@ import {
 import { cn, downloadTextFile, formatDateInput, toCsv, diffDays } from "@/lib/utils";
 import { usePermission } from "@/lib/use-permission";
 import { useConfirm } from "@/components/confirm-provider";
+import { useSystemFeedback } from "@/components/system-feedback-provider";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
 import { Select } from "@/components/ui/select";
 import {
   Table,
@@ -31,8 +31,19 @@ import { api } from "@/lib/api-client";
 import { useAuth } from "@/contexts/auth-context";
 import { useCurrentProject } from "@/contexts/current-project-context";
 import { useDraftedState } from "@/lib/use-drafted-state";
-import { TableContextMenu, type TableContextMenuAction, useTableContextMenu } from "@/components/table-context-menu";
+import {
+  TableContextMenu,
+  TableRowMenuTrigger,
+  type TableContextMenuAction,
+  useTableContextMenu,
+} from "@/components/table-context-menu";
 import { HierarchicalMultiSelect, type HierarchicalSelectOption } from "@/components/hierarchical-multi-select";
+import { InlineEditableInput, InlineEditableTextarea } from "@/components/inline-editable-input";
+import { isImeComposing } from "@/lib/keyboard-ime";
+import {
+  subscribeProjectDataChanged,
+  type ProjectDataScope,
+} from "@/lib/project-data-events";
 import {
   ITEM_STATUS_VALUES,
   itemProgressFields,
@@ -232,6 +243,453 @@ interface ItemStructureResult {
   movedItemIds: string[];
 }
 
+const EMPTY_VALIDATION_ERRORS: string[] = [];
+const ITEM_SEQUENCE_COLUMN_LEFT = 0;
+const ITEM_MATTER_CODE_COLUMN_LEFT = ITEM_SEQUENCE_COLUMN_LEFT + 64;
+const itemTitleColumnLeft = (isWeekly: boolean) => ITEM_MATTER_CODE_COLUMN_LEFT + (isWeekly ? 120 : 0);
+
+const getOwnerOptionsFromMap = (
+  ownerOptionsByProjectId: Record<string, ProjectOwnerOption[]>,
+  projectId?: string,
+  currentOwner?: string,
+): ProjectOwnerOption[] => {
+  const options = projectId ? ownerOptionsByProjectId[projectId] ?? [] : [];
+  if (!currentOwner || options.some((option) => option.personName === currentOwner)) {
+    return options;
+  }
+  return [...options, { personName: currentOwner, label: `${currentOwner}（当前值）` }];
+};
+
+interface ItemRowActions {
+  selectSequence: (itemId: string, event: MouseEvent<HTMLElement>) => void;
+  openEdit: (item: ItemRecord, field: EditableField) => void;
+  rowContextMenu: (item: ItemRecord, event: MouseEvent<HTMLElement>) => void;
+  rowContextMenuAt: (item: ItemRecord, trigger: HTMLElement) => void;
+  startDrag: (itemId: string, event: DragEvent<HTMLTableRowElement>) => void;
+  dragOver: (itemId: string, event: DragEvent<HTMLTableRowElement>) => void;
+  drop: (itemId: string, event: DragEvent<HTMLTableRowElement>) => void;
+  dragEnd: () => void;
+  previewField: <K extends keyof ItemRecord>(key: K, value: ItemRecord[K]) => void;
+  updateField: <K extends keyof ItemRecord>(key: K, value: ItemRecord[K]) => void;
+  updateProgress: (progress: number) => void;
+  cancelEdit: () => void;
+  commitEdit: () => void;
+  selectChange: <K extends keyof ItemRecord>(key: K, value: ItemRecord[K], item: ItemRecord) => void | Promise<void>;
+  openRisk: (risk: LinkedRisk) => void;
+  registerEditingRow: (element: HTMLTableRowElement | null) => void;
+}
+
+interface ItemDataRowProps {
+  item: ItemRecord;
+  index: number;
+  editing: boolean;
+  editingField: EditableField | null;
+  draft: ItemRecord | null;
+  isSelected: boolean;
+  isDragging: boolean;
+  dropPosition: DropPosition | null;
+  canEdit: boolean;
+  isWeekly: boolean;
+  taskSelectOptions: HierarchicalSelectOption[];
+  ownerOptionsByProjectId: Record<string, ProjectOwnerOption[]>;
+  validationErrors: string[];
+  actions: ItemRowActions;
+}
+
+/**
+ * 事项数据行（含行内编辑态）。使用 React.memo 隔离渲染：
+ * 未编辑行的 props 保持稳定引用，编辑行局部输入/提交时其余行不会重渲染。
+ */
+export const ItemDataRow = memo(function ItemDataRow({
+  item,
+  index,
+  editing,
+  editingField,
+  draft,
+  isSelected,
+  isDragging,
+  dropPosition,
+  canEdit,
+  isWeekly,
+  taskSelectOptions,
+  ownerOptionsByProjectId,
+  validationErrors,
+  actions,
+}: ItemDataRowProps) {
+  const row = editing && draft ? draft : item;
+  const startDev = diffDays(row.plannedStartDate, row.actualStartDate);
+  const endDev = diffDays(row.plannedEndDate, row.actualEndDate);
+  const showDev = startDev !== null || endDev !== null;
+  const devText = (value: number | null) =>
+    value === null ? null : value === 0 ? "0" : value > 0 ? `+${value}天` : `${value}天`;
+  const isEditingField = (field: EditableField) => editing && editingField === field;
+  const frozenRowBackground = editing
+    ? FROZEN_ACTIVE_ROW_BACKGROUND
+    : frozenDataRowBackground(isSelected);
+  const titleColumnLeft = itemTitleColumnLeft(isWeekly);
+  const ownerOptions = getOwnerOptionsFromMap(ownerOptionsByProjectId, item.projectId, item.owner);
+
+  const handleDirectEditKeyDown = (
+    event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>,
+  ) => {
+    if (isImeComposing(event)) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      actions.cancelEdit();
+      return;
+    }
+    if (event.key !== "Enter") return;
+    if (event.currentTarget instanceof HTMLTextAreaElement && event.shiftKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.blur();
+  };
+
+  const editTriggerProps = (field: EditableField) => {
+    if (!canEdit) return {};
+    return {
+      role: "button" as const,
+      tabIndex: 0,
+      onClick: () => actions.openEdit(item, field),
+      onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
+        if (isImeComposing(event)) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          actions.openEdit(item, field);
+        }
+      },
+    };
+  };
+
+  return (
+    <TableRow
+      ref={editing ? (element) => actions.registerEditingRow(element) : undefined}
+      data-table-row-id={item.id}
+      draggable={canEdit && !editing}
+      onDragStart={(event) => actions.startDrag(item.id, event)}
+      onDragOver={(event) => actions.dragOver(item.id, event)}
+      onDrop={(event) => actions.drop(item.id, event)}
+      onDragEnd={() => actions.dragEnd()}
+      onContextMenu={(event) => actions.rowContextMenu(item, event)}
+      onBlur={editing
+        ? (event) => {
+            const nextElement = event.relatedTarget instanceof HTMLElement ? event.relatedTarget : null;
+            if (nextElement?.closest('[data-slot="dropdown-menu-content"]')) return;
+            if (nextElement && event.currentTarget.contains(nextElement)) return;
+            actions.commitEdit();
+          }
+        : undefined}
+      className={
+        editing
+          ? "group h-8 align-top bg-primary/5"
+          : canEdit
+            ? [
+                "group h-8 cursor-grab align-top transition-[background,box-shadow,transform] duration-150 active:cursor-grabbing",
+                "bg-transparent",
+                "hover:bg-primary/5",
+                isSelected ? "bg-primary/10 ring-1 ring-inset ring-primary/35" : "",
+                isDragging ? "scale-[0.995] opacity-45 shadow-lg" : "",
+                dropPosition === "before" && !isDragging
+                  ? "translate-y-1 bg-primary/10 shadow-[inset_0_6px_0_hsl(var(--primary)/0.16),inset_0_2px_0_hsl(var(--primary))]"
+                  : "",
+                dropPosition === "after" && !isDragging
+                  ? "-translate-y-1 bg-primary/10 shadow-[inset_0_-6px_0_hsl(var(--primary)/0.16),inset_0_-2px_0_hsl(var(--primary))]"
+                  : "",
+              ].filter(Boolean).join(" ")
+            : ["group h-8 align-top", "bg-transparent"].join(" ")
+      }
+    >
+      <TableCell
+        className={cn(
+          FROZEN_CELL_CLASS,
+          frozenRowBackground,
+          "w-[64px] min-w-[64px] max-w-[64px] cursor-pointer select-none text-xs tabular-nums text-muted-foreground",
+          isSelected && "!bg-primary/15 font-semibold text-primary",
+        )}
+        style={{ left: ITEM_SEQUENCE_COLUMN_LEFT }}
+        onClick={(event) => {
+          event.stopPropagation();
+          actions.selectSequence(item.id, event);
+        }}
+        title="单击选择；Ctrl/Cmd 多选；Shift 连选"
+      >
+        <div className="flex items-center justify-between gap-1">
+          <span>{index + 1}</span>
+          <TableRowMenuTrigger
+            label={`打开事项「${item.title || item.matterCode || "未命名"}」操作菜单`}
+            onOpen={(trigger) => actions.rowContextMenuAt(item, trigger)}
+          />
+        </div>
+      </TableCell>
+      {isWeekly && (
+        <TableCell
+          className={`${FROZEN_CELL_CLASS} ${frozenRowBackground} w-[120px] min-w-[120px] max-w-[120px] whitespace-nowrap`}
+          style={{ left: ITEM_MATTER_CODE_COLUMN_LEFT }}
+        >
+          <span className="font-mono text-[11px] font-semibold text-muted-foreground">
+            {row.matterCode || "-"}
+          </span>
+        </TableCell>
+      )}
+      <TableCell
+        className={`${FROZEN_EDGE_CELL_CLASS} ${frozenRowBackground} w-[320px] min-w-[320px] max-w-[320px]`}
+        style={{ left: titleColumnLeft }}
+      >
+        {isEditingField("title") ? (
+          <div className="min-w-0">
+            <InlineEditableInput
+              value={row.title}
+              onCommit={(value) => actions.updateField("title", value)}
+              onPreviewChange={(value) => actions.previewField("title", value)}
+              onCancel={() => actions.cancelEdit()}
+              className={cn(INLINE_INPUT_CLASS, validationErrors.includes("title") && "border-destructive ring-1 ring-destructive/30")}
+              placeholder="事项名称"
+              autoFocus
+            />
+            {validationErrors.includes("title") && <span className="mt-1 block text-[10px] text-destructive">请填写事项名称</span>}
+          </div>
+        ) : isEditingField("description") ? (
+          <div className="min-w-[220px]">
+            <InlineEditableTextarea
+              value={row.description}
+              onCommit={(value) => actions.updateField("description", value)}
+              onPreviewChange={(value) => actions.previewField("description", value)}
+              onCancel={() => actions.cancelEdit()}
+              className={INLINE_TEXTAREA_CLASS}
+              placeholder="事项描述"
+              autoFocus
+            />
+          </div>
+        ) : (
+          <>
+            <div
+              className={cn(
+                canEdit ? "cursor-pointer rounded px-1 py-0.5 font-medium text-xs leading-tight hover:bg-primary/10" : "font-medium text-xs leading-tight",
+                item.progress >= 100 && "text-muted-foreground line-through",
+              )}
+              {...editTriggerProps("title")}
+            >
+              {item.title}
+            </div>
+            <div
+              className={canEdit ? "cursor-pointer rounded px-1 py-0.5 text-[10px] text-muted-foreground line-clamp-1 hover:bg-primary/10" : "text-[10px] text-muted-foreground line-clamp-1"}
+              {...editTriggerProps("description")}
+              title={item.description || "填写详细事件内容"}
+            >
+              {item.description || "-"}
+            </div>
+          </>
+        )}
+      </TableCell>
+      {isWeekly && (
+        <TableCell>
+          <HierarchicalMultiSelect
+            options={taskSelectOptions}
+            value={item.ganttTaskIds ?? []}
+            onChange={(ids) => void actions.selectChange("ganttTaskIds", ids, item)}
+            multiple
+            applyOnClose
+            disabled={!canEdit}
+            placeholder="不关联"
+            searchPlaceholder="搜索任务 ID、名称或类别"
+            ariaLabel="关联任务"
+            className={`${GHOST_SELECT_CLASS} min-w-[180px] !border-transparent !bg-transparent hover:!border-transparent hover:!bg-transparent focus-visible:!border-transparent focus-visible:!bg-transparent`}
+            portalContainer={typeof document === "undefined" ? null : document.body}
+          />
+        </TableCell>
+      )}
+      <TableCell className="text-xs min-w-[150px]">
+        <Select
+          variant="ghost"
+          value={item.owner}
+          onChange={(event) => void actions.selectChange("owner", event.target.value, item)}
+          className={`${GHOST_SELECT_CLASS} w-[150px]`}
+          disabled={!canEdit}
+        >
+          {ownerOptions.map((ownerOption) => (
+            <option key={ownerOption.personName} value={ownerOption.personName}>
+              {ownerOption.label}
+            </option>
+          ))}
+        </Select>
+      </TableCell>
+      <TableCell>
+        <Select
+          variant="ghost"
+          value={item.priority}
+          onChange={(event) => void actions.selectChange("priority", event.target.value as ItemPriority, item)}
+          className={cn(GHOST_SELECT_CLASS, "!w-[88px] !min-w-[88px] !max-w-[88px]")}
+        >
+          {Object.values(ItemPriority).map((priority) => (
+            <option key={priority} value={priority}>{ITEM_PRIORITY_LABEL[priority]}</option>
+          ))}
+        </Select>
+      </TableCell>
+      <TableCell className={canEdit ? "cursor-pointer text-xs whitespace-nowrap hover:bg-primary/5" : "text-xs whitespace-nowrap"} {...editTriggerProps("plannedStartDate")}>
+        {isEditingField("plannedStartDate") ? (
+          <Input
+            type="date"
+            value={formatDateInput(row.plannedStartDate)}
+            onChange={(event) => actions.updateField("plannedStartDate", event.target.value)}
+            onKeyDown={handleDirectEditKeyDown}
+            className={`${INLINE_INPUT_CLASS} w-[122px]`}
+            autoFocus
+          />
+        ) : DATE_CELL(item.plannedStartDate)}
+      </TableCell>
+      <TableCell className={canEdit ? "cursor-pointer text-xs whitespace-nowrap hover:bg-primary/5" : "text-xs whitespace-nowrap"} {...editTriggerProps("plannedEndDate")}>
+        {isEditingField("plannedEndDate") ? (
+          <Input
+            type="date"
+            value={formatDateInput(row.plannedEndDate)}
+            onChange={(event) => {
+              actions.updateField("plannedEndDate", event.target.value);
+              actions.updateField("dueDate", event.target.value);
+            }}
+            onKeyDown={handleDirectEditKeyDown}
+            className={`${INLINE_INPUT_CLASS} w-[122px]`}
+            autoFocus
+          />
+        ) : DATE_CELL(item.plannedEndDate)}
+      </TableCell>
+      <TableCell className={canEdit ? "cursor-pointer text-xs whitespace-nowrap hover:bg-primary/5" : "text-xs whitespace-nowrap"} {...editTriggerProps("actualStartDate")}>
+        {isEditingField("actualStartDate") ? (
+          <Input
+            type="date"
+            value={formatDateInput(row.actualStartDate)}
+            onChange={(event) => actions.updateField("actualStartDate", event.target.value)}
+            onKeyDown={handleDirectEditKeyDown}
+            className={`${INLINE_INPUT_CLASS} w-[122px]`}
+            autoFocus
+          />
+        ) : DATE_CELL(item.actualStartDate)}
+      </TableCell>
+      <TableCell className={canEdit ? "cursor-pointer text-xs whitespace-nowrap hover:bg-primary/5" : "text-xs whitespace-nowrap"} {...editTriggerProps("actualEndDate")}>
+        {isEditingField("actualEndDate") ? (
+          <Input
+            type="date"
+            value={formatDateInput(row.actualEndDate)}
+            onChange={(event) => actions.updateField("actualEndDate", event.target.value)}
+            onKeyDown={handleDirectEditKeyDown}
+            className={`${INLINE_INPUT_CLASS} w-[122px]`}
+            autoFocus
+          />
+        ) : DATE_CELL(item.actualEndDate)}
+      </TableCell>
+      <TableCell className="text-xs whitespace-nowrap">
+        {showDev ? (
+          <div className="flex flex-col leading-tight">
+            <span>起:{devText(startDev) ?? "-"}</span>
+            <span>止:{devText(endDev) ?? "-"}</span>
+          </div>
+        ) : (
+          "-"
+        )}
+      </TableCell>
+      <TableCell className={canEdit ? "cursor-pointer hover:bg-primary/5" : undefined} {...editTriggerProps("progress")}>
+        {isEditingField("progress") ? (
+          <div className="flex items-center gap-1">
+            <Input
+              type="number"
+              min={0}
+              max={100}
+              value={itemProgressInputValue(row.progress)}
+              onChange={(event) => actions.updateProgress(Math.min(100, Math.max(0, Number.parseInt(event.target.value, 10) || 0)))}
+              onKeyDown={handleDirectEditKeyDown}
+              className={cn(`${INLINE_INPUT_CLASS} w-[64px]`, validationErrors.includes("progress") && "border-destructive ring-1 ring-destructive/30")}
+              autoFocus
+            />
+            <span className="text-[10px] text-muted-foreground">%</span>
+          </div>
+        ) : (
+          <div className="flex items-center gap-1">
+            <div className="h-1.5 w-12 overflow-hidden rounded-full bg-muted">
+              <div
+                className={`h-full ${PROGRESS_BAR_COLOR(item.progress)}`}
+                style={{ width: `${Math.min(100, Math.max(0, item.progress))}%` }}
+              />
+            </div>
+            <span className="text-[10px] text-muted-foreground tabular-nums">{item.progress}%</span>
+          </div>
+        )}
+      </TableCell>
+      <TableCell>
+        <ItemStatusReadout
+          progress={row.progress}
+          className="h-7 w-[92px] border-0 bg-transparent"
+        />
+      </TableCell>
+      <TableCell>
+        <Select
+          variant="ghost"
+          value={item.health}
+          onChange={(event) => void actions.selectChange("health", event.target.value as ItemHealth, item)}
+          className={`${GHOST_SELECT_CLASS} w-[92px]`}
+        >
+          {Object.values(ItemHealth).map((health) => (
+            <option key={health} value={health}>{ITEM_HEALTH_LABEL[health]}</option>
+          ))}
+        </Select>
+      </TableCell>
+      <TableCell className={cn(ITEM_LONG_TEXT_CELL_CLASS, canEdit && "cursor-pointer hover:bg-primary/5")} {...editTriggerProps("issueAndAction")}>
+        {isEditingField("issueAndAction") ? (
+          <InlineEditableTextarea
+            value={row.issueAndAction}
+            onCommit={(value) => actions.updateField("issueAndAction", value)}
+            onPreviewChange={(value) => actions.previewField("issueAndAction", value)}
+            onCancel={() => actions.cancelEdit()}
+            className={ITEM_LONG_TEXT_EDITOR_CLASS}
+            autoFocus
+          />
+        ) : (
+          <div className="line-clamp-2 min-w-0 break-words text-[10px] leading-4 [overflow-wrap:anywhere]" title={item.issueAndAction || undefined}>
+            {item.issueAndAction || "-"}
+          </div>
+        )}
+      </TableCell>
+      <TableCell className={cn(ITEM_LONG_TEXT_CELL_CLASS, canEdit && "cursor-pointer hover:bg-primary/5")} {...editTriggerProps("dependency")}>
+        {isEditingField("dependency") ? (
+          <InlineEditableTextarea
+            value={row.dependency}
+            onCommit={(value) => actions.updateField("dependency", value)}
+            onPreviewChange={(value) => actions.previewField("dependency", value)}
+            onCancel={() => actions.cancelEdit()}
+            className={ITEM_LONG_TEXT_EDITOR_CLASS}
+            autoFocus
+          />
+        ) : (
+          <div className="line-clamp-2 min-w-0 break-words text-[10px] leading-4 [overflow-wrap:anywhere]" title={item.dependency || undefined}>
+            {item.dependency || "-"}
+          </div>
+        )}
+      </TableCell>
+      <TableCell className="w-[220px] min-w-[220px] max-w-[220px] overflow-hidden text-[11px]">
+        {(item.linkedRisks ?? []).length > 0 ? (
+          <div className="flex flex-wrap gap-1">
+            {item.linkedRisks.map((risk) => (
+              <button
+                key={risk.id}
+                type="button"
+                draggable={false}
+                className="inline-flex max-w-full items-center gap-1 rounded border border-border/70 bg-background/45 px-1.5 py-0.5 text-left text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:bg-primary/[0.07] hover:text-foreground"
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  actions.openRisk(risk);
+                }}
+                title={`查看 ${risk.riskCode} 风险详情`}
+              >
+                <span className="shrink-0 font-mono font-semibold text-primary">{risk.riskCode}</span>
+                <span className="truncate">{risk.riskName}</span>
+              </button>
+            ))}
+          </div>
+        ) : "-"}
+      </TableCell>
+    </TableRow>
+  );
+});
+
 export const ItemPanel = ({
   kind,
   apiPath,
@@ -243,6 +701,7 @@ export const ItemPanel = ({
 }: ItemPanelProps) => {
   const { can } = usePermission();
   const confirm = useConfirm();
+  const { notify } = useSystemFeedback();
   const { user } = useAuth();
   const { currentProject, currentProjectId } = useCurrentProject();
   const [items, setItems] = useState<ItemRecord[]>([]);
@@ -276,7 +735,38 @@ export const ItemPanel = ({
   const [reordering, setReordering] = useState(false);
   const [selectedRisk, setSelectedRisk] = useState<LinkedRisk | null>(null);
   const activeEditRowRef = useRef<HTMLTableRowElement>(null);
-  const { menu, openContextMenu, closeContextMenu } = useTableContextMenu();
+  const rowActionsRef = useRef<ItemRowActions>(undefined as unknown as ItemRowActions);
+  // 稳定身份的行回调集合：方法内部在事件发生时读取最新实现，避免 React.memo 失效。
+  const rowActions = useMemo<ItemRowActions>(() => {
+    const latest = () => rowActionsRef.current;
+    return {
+      selectSequence: (itemId, event) => latest().selectSequence(itemId, event),
+      openEdit: (item, field) => latest().openEdit(item, field),
+      rowContextMenu: (item, event) => latest().rowContextMenu(item, event),
+      rowContextMenuAt: (item, trigger) => latest().rowContextMenuAt(item, trigger),
+      startDrag: (itemId, event) => latest().startDrag(itemId, event),
+      dragOver: (itemId, event) => latest().dragOver(itemId, event),
+      drop: (itemId, event) => latest().drop(itemId, event),
+      dragEnd: () => latest().dragEnd(),
+      previewField: <K extends keyof ItemRecord>(key: K, value: ItemRecord[K]) => latest().previewField(key, value),
+      updateField: <K extends keyof ItemRecord>(key: K, value: ItemRecord[K]) => latest().updateField(key, value),
+      updateProgress: (progress) => latest().updateProgress(progress),
+      cancelEdit: () => latest().cancelEdit(),
+      commitEdit: () => latest().commitEdit(),
+      selectChange: <K extends keyof ItemRecord>(key: K, value: ItemRecord[K], item: ItemRecord) => latest().selectChange(key, value, item),
+      openRisk: (risk) => latest().openRisk(risk),
+      registerEditingRow: (element) => latest().registerEditingRow(element),
+    };
+  }, []);
+  const { menu, openContextMenu, openContextMenuAt, closeContextMenu } = useTableContextMenu();
+  const editingIdRef = useRef<string | null>(null);
+  const pendingExternalRefreshRef = useRef(false);
+  const pendingExternalScopesRef = useRef<Set<ProjectDataScope>>(new Set());
+  const [relatedOptionsRefreshToken, setRelatedOptionsRefreshToken] = useState(0);
+
+  useEffect(() => {
+    editingIdRef.current = editingId;
+  }, [editingId]);
 
   const canView = can(`${kind}-items:view`);
   const canCreate = can(`${kind}-items:create`);
@@ -345,7 +835,7 @@ export const ItemPanel = ({
   const saveCurrentView = () => {
     const name = viewName.trim();
     if (!name) {
-      alert("请填写视图名称");
+      notify("请填写视图名称", "warning");
       return;
     }
 
@@ -405,6 +895,10 @@ export const ItemPanel = ({
   }, [fetchData]);
 
   const handleHistoryRestored = useCallback(async (targetIds: string[]) => {
+    editingIdRef.current = null;
+    draftRef.current = null;
+    pendingExternalRefreshRef.current = false;
+    pendingExternalScopesRef.current.clear();
     setEditingId(null);
     setEditingField(null);
     setValidationErrors([]);
@@ -418,6 +912,7 @@ export const ItemPanel = ({
     undo,
     redo,
     runWithHistory,
+    clearHistory,
     undoEntry,
     redoEntry,
     historyBusy,
@@ -426,13 +921,46 @@ export const ItemPanel = ({
     module: "WEEKLY_ITEMS",
     enabled: isWeekly && Boolean(currentProjectId),
     onRestored: handleHistoryRestored,
-    onError: (errorTitle, message) => alert(`${errorTitle}\n${message}`),
-    onWarning: (message) => alert(message),
+    onError: (errorTitle, message) => notify(`${errorTitle}\n${message}`, "error"),
+    onWarning: (message) => notify(message, "warning"),
   });
 
   const runItemAction = useCallback(<T,>(label: string, targetIds: string[], action: () => Promise<T>) => (
     isWeekly && currentProjectId ? runWithHistory(label, targetIds, action) : action()
   ), [currentProjectId, isWeekly, runWithHistory]);
+
+  const applyExternalRefresh = useCallback((scopes: ProjectDataScope[]) => {
+    // 助手写入后旧的快照撤销栈可能把最新数据覆盖回去，直接清空。
+    clearHistory();
+    const needsItems = scopes.includes("weekly-items") || scopes.includes("risk-register");
+    const needsOptions = scopes.includes("gantt") || scopes.includes("project");
+    if (needsItems) void fetchData({ showLoading: false });
+    if (needsOptions) setRelatedOptionsRefreshToken((current) => current + 1);
+  }, [clearHistory, fetchData]);
+
+  const flushPendingExternalRefresh = useCallback(() => {
+    if (!pendingExternalRefreshRef.current) return;
+    pendingExternalRefreshRef.current = false;
+    const scopes = [...pendingExternalScopesRef.current];
+    pendingExternalScopesRef.current.clear();
+    applyExternalRefresh(scopes);
+  }, [applyExternalRefresh]);
+
+  // 佳佳助手写入事项 / 甘特 / 风险后静默刷新；行内编辑期间延迟到保存或取消后补刷。
+  useEffect(() => subscribeProjectDataChanged(
+    ["weekly-items", "gantt", "risk-register"],
+    currentProjectId,
+    (detail) => {
+      const creating = editingIdRef.current === null && draftRef.current !== null;
+      if (editingIdRef.current !== null || creating) {
+        pendingExternalRefreshRef.current = true;
+        detail.scopes.forEach((scope) => pendingExternalScopesRef.current.add(scope));
+        clearHistory();
+        return;
+      }
+      applyExternalRefresh(detail.scopes);
+    },
+  ), [applyExternalRefresh, clearHistory, currentProjectId]);
 
   const filtered = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
@@ -545,7 +1073,7 @@ export const ItemPanel = ({
     setEditingId(null);
     setEditingField(null);
     setValidationErrors([]);
-    setDraft({
+    const nextDraft: ItemRecord = {
       id: "",
       projectId: currentProjectId ?? "",
       matterCode: "",
@@ -581,7 +1109,9 @@ export const ItemPanel = ({
             status: currentProject.status,
           }
         : undefined,
-    });
+    };
+    draftRef.current = nextDraft;
+    setDraft(nextDraft);
   };
 
   const openEdit = (item: ItemRecord, field: EditableField) => {
@@ -592,27 +1122,47 @@ export const ItemPanel = ({
     setEditingId(item.id);
     setEditingField(field);
     setValidationErrors([]);
-    setDraft({ ...item, status: itemStatusFromProgress(item.progress) });
+    const nextDraft = { ...item, status: itemStatusFromProgress(item.progress) };
+    draftRef.current = nextDraft;
+    setDraft(nextDraft);
   };
 
   const cancelEdit = () => {
+    editingIdRef.current = null;
+    draftRef.current = null;
     setEditingId(null);
     setEditingField(null);
     setValidationErrors([]);
     clearDraft();
+    flushPendingExternalRefresh();
   };
 
   const updateDraft = <K extends keyof ItemRecord>(key: K, value: ItemRecord[K]) => {
     setValidationErrors((prev) => prev.filter((field) => field !== key));
-    setDraft((prev) => (prev ? { ...prev, [key]: value } : prev));
+    const current = draftRef.current;
+    if (!current) return;
+    const next = { ...current, [key]: value };
+    draftRef.current = next;
+    setDraft(next);
+  };
+
+  /** 键入期间只同步父级草稿 ref，不触发 setDraft；用于未失焦点击外部提交时读取最新文本。 */
+  const previewDraftField = <K extends keyof ItemRecord>(key: K, value: ItemRecord[K]) => {
+    const current = draftRef.current;
+    if (!current) return;
+    draftRef.current = { ...current, [key]: value };
   };
 
   const updateDraftProgress = (progress: number) => {
     setValidationErrors((prev) => prev.filter((field) => field !== "progress"));
-    setDraft((prev) => (prev ? {
-      ...prev,
-      ...itemProgressFields(progress, prev.actualEndDate, undefined, prev.progress),
-    } : prev));
+    const current = draftRef.current;
+    if (!current) return;
+    const next = {
+      ...current,
+      ...itemProgressFields(progress, current.actualEndDate, undefined, current.progress),
+    };
+    draftRef.current = next;
+    setDraft(next);
   };
 
   const commitSelectChange = async <K extends keyof ItemRecord>(key: K, value: ItemRecord[K], itemOverride?: ItemRecord) => {
@@ -654,11 +1204,25 @@ export const ItemPanel = ({
         setItems(previousItems);
       }
       console.error("commitSelectChange error:", error);
-      alert(error instanceof Error ? error.message : "保存失败");
+      notify(error instanceof Error ? error.message : "保存失败", "error");
     } finally {
       setSaving(false);
     }
   };
+
+  // 仅当关联项目 ID 集合变化时才重新拉取甘特任务 / 项目成员；
+  // 行内输入导致的 items 引用变化不会触发重复请求。
+  const draftProjectId = draft?.projectId;
+  const relatedProjectIdsKey = useMemo(() => {
+    if (!isWeekly) return "";
+    const ids = new Set<string>();
+    for (const item of items) {
+      if (item.projectId) ids.add(item.projectId);
+    }
+    if (currentProjectId) ids.add(currentProjectId);
+    if (draftProjectId) ids.add(draftProjectId);
+    return [...ids].sort().join(",");
+  }, [items, currentProjectId, draftProjectId, isWeekly]);
 
   useEffect(() => {
     if (!isWeekly) {
@@ -666,10 +1230,7 @@ export const ItemPanel = ({
       return;
     }
 
-    // 从当前事项列表 + 正在编辑的草稿中收集唯一的 projectId
-    const ids = new Set(items.map((item) => item.projectId).filter(Boolean));
-    if (draft?.projectId) ids.add(draft.projectId);
-    const projectIds = [...ids];
+    const projectIds = relatedProjectIdsKey.split(",").filter(Boolean);
     if (projectIds.length === 0) {
       setTaskOptions([]);
       return;
@@ -698,7 +1259,7 @@ export const ItemPanel = ({
     return () => {
       alive = false;
     };
-  }, [items, draft?.projectId, isWeekly]);
+  }, [isWeekly, relatedOptionsRefreshToken, relatedProjectIdsKey]);
 
   useEffect(() => {
     if (!isWeekly) {
@@ -706,10 +1267,7 @@ export const ItemPanel = ({
       return;
     }
 
-    const ids = new Set(items.map((item) => item.projectId).filter(Boolean));
-    if (currentProjectId) ids.add(currentProjectId);
-    if (draft?.projectId) ids.add(draft.projectId);
-    const projectIds = [...ids];
+    const projectIds = relatedProjectIdsKey.split(",").filter(Boolean);
     if (projectIds.length === 0) {
       setOwnerOptionsByProjectId({});
       return;
@@ -750,7 +1308,7 @@ export const ItemPanel = ({
     return () => {
       alive = false;
     };
-  }, [currentProjectId, draft?.projectId, isWeekly, items]);
+  }, [isWeekly, relatedOptionsRefreshToken, relatedProjectIdsKey]);
 
   const validateDraft = (item: ItemRecord) => {
     const errors: string[] = [];
@@ -762,18 +1320,19 @@ export const ItemPanel = ({
   };
 
   const submitCreate = async () => {
-    if (!draft || submittingRef.current) return;
+    const currentDraft = draftRef.current;
+    if (!currentDraft || submittingRef.current) return;
     if (!currentProjectId) {
-      alert("请先从项目列表中选择当前项目");
+      notify("请先从项目列表中选择当前项目", "warning");
       return;
     }
-    if (!validateDraft(draft)) return;
+    if (!validateDraft(currentDraft)) return;
     submittingRef.current = true;
     setSaving(true);
     try {
       const targetIds: string[] = [];
-      await runItemAction(`新增事项「${draft.title.trim()}」`, targetIds, async () => {
-        const { id: _id, createdAt: _ca, updatedAt: _ua, project: _p, matterCode: _mc, linkedRisks: _lr, linkedTasks: _lt, ...payload } = draft;
+      await runItemAction(`新增事项「${currentDraft.title.trim()}」`, targetIds, async () => {
+        const { id: _id, createdAt: _ca, updatedAt: _ua, project: _p, matterCode: _mc, linkedRisks: _lr, linkedTasks: _lt, ...payload } = currentDraft;
         void _id; void _ca; void _ua; void _p; void _mc; void _lr; void _lt;
         const savedItem = normalizeItemRecord(await api.post<ItemRecord>(apiPath, payload));
         targetIds.push(savedItem.id);
@@ -781,8 +1340,10 @@ export const ItemPanel = ({
         clearDraft();
         setValidationErrors([]);
       });
+      draftRef.current = null;
+      flushPendingExternalRefresh();
     } catch (error) {
-      alert(error instanceof Error ? error.message : "保存失败");
+      notify(error instanceof Error ? error.message : "保存失败", "error");
     } finally {
       submittingRef.current = false;
       setSaving(false);
@@ -790,46 +1351,33 @@ export const ItemPanel = ({
   };
 
   const submitEdit = async () => {
-    if (!draft || submittingRef.current) return;
-    if (!validateDraft(draft)) return;
+    const currentDraft = draftRef.current;
+    if (!currentDraft || submittingRef.current) return;
+    if (!validateDraft(currentDraft)) return;
     submittingRef.current = true;
     setSaving(true);
     try {
-      await runItemAction(`编辑事项「${draft.title.trim()}」`, [draft.id], async () => {
-        const { id: _id, createdAt: _ca, updatedAt: _ua, project: _p, matterCode: _mc, linkedRisks: _lr, linkedTasks: _lt, ...payload } = draft;
+      await runItemAction(`编辑事项「${currentDraft.title.trim()}」`, [currentDraft.id], async () => {
+        const { id: _id, createdAt: _ca, updatedAt: _ua, project: _p, matterCode: _mc, linkedRisks: _lr, linkedTasks: _lt, ...payload } = currentDraft;
         void _id; void _ca; void _ua; void _p; void _mc; void _lr; void _lt;
         const savedItem = normalizeItemRecord(
-          await api.put<ItemRecord>(`${apiPath}/${draft.id}`, payload),
+          await api.put<ItemRecord>(`${apiPath}/${currentDraft.id}`, payload),
         );
         setItems((prev) => prev.map((item) => (item.id === savedItem.id ? savedItem : item)));
         cancelEdit();
       });
     } catch (error) {
-      alert(error instanceof Error ? error.message : "保存失败");
+      notify(error instanceof Error ? error.message : "保存失败", "error");
     } finally {
       submittingRef.current = false;
       setSaving(false);
     }
   };
 
-  const handleEditKeyDown = (
-    event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>
-  ) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      cancelEdit();
-      return;
-    }
-    if (event.key !== "Enter") return;
-    if (event.currentTarget instanceof HTMLTextAreaElement && event.shiftKey) return;
-    event.preventDefault();
-    event.stopPropagation();
-    event.currentTarget.blur();
-  };
-
   const handleCreateKeyDown = (
     event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>
   ) => {
+    if (isImeComposing(event)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       cancelEdit();
@@ -842,27 +1390,12 @@ export const ItemPanel = ({
     event.currentTarget.blur();
   };
 
-  const editTriggerProps = (item: ItemRecord, field: EditableField) => {
-    if (!canEdit) return {};
-    return {
-      role: "button" as const,
-      tabIndex: 0,
-      onClick: () => openEdit(item, field),
-      onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          openEdit(item, field);
-        }
-      },
-    };
-  };
-
-  const handleDraftBlur = (event: FocusEvent<HTMLElement>, mode: "create" | "edit") => {
+  const handleCreateBlur = (event: FocusEvent<HTMLElement>) => {
     const nextElement = event.relatedTarget instanceof HTMLElement ? event.relatedTarget : null;
     if (nextElement?.closest('[data-slot="dropdown-menu-content"]')) return;
     const nextTarget = nextElement as Node | null;
     if (nextTarget && event.currentTarget.contains(nextTarget)) return;
-    void (mode === "create" ? submitCreate() : submitEdit());
+    void submitCreate();
   };
 
   useCommitOnOutsidePointer(Boolean(draft), activeEditRowRef, () => (
@@ -894,7 +1427,7 @@ export const ItemPanel = ({
       setSelectionAnchorId(null);
       await fetchData({ showLoading: false });
     } catch (err) {
-      alert(err instanceof Error ? err.message : "删除失败");
+      notify(err instanceof Error ? err.message : "删除失败", "error");
     } finally {
       setDeletingSelected(false);
     }
@@ -906,7 +1439,7 @@ export const ItemPanel = ({
       await runItemAction(`删除事项「${item.title}」`, [item.id], () => api.delete(`${apiPath}/${item.id}`));
       await fetchData({ showLoading: false });
     } catch (error) {
-      alert(error instanceof Error ? error.message : "删除失败");
+      notify(error instanceof Error ? error.message : "删除失败", "error");
     }
   };
 
@@ -925,7 +1458,7 @@ export const ItemPanel = ({
     const sourceItemIds = operation === "INSERT" ? [] : clipboard?.itemIds ?? [];
     if (operation !== "INSERT" && (!clipboard || clipboard.projectId !== currentProjectId)) return;
     if (operation === "MOVE" && sourceItemIds.includes(anchorItemId)) {
-      alert("剪切的事项不能粘贴到自身，请选择其他目标行");
+      notify("剪切的事项不能粘贴到自身，请选择其他目标行", "warning");
       return;
     }
 
@@ -956,9 +1489,9 @@ export const ItemPanel = ({
         }
       }
     } catch (error) {
-      alert(error instanceof Error ? error.message : `${label}失败`);
+      notify(error instanceof Error ? error.message : `${label}失败`, "error");
     }
-  }, [clipboard, currentProjectId, fetchData, isWeekly, runItemAction, setDraft]);
+  }, [clipboard, currentProjectId, fetchData, isWeekly, notify, runItemAction, setDraft]);
 
   const itemContextActions = (item?: ItemRecord, targetIds: string[] = []): TableContextMenuAction[] => {
     const clipboardReady = Boolean(clipboard && clipboard.projectId === currentProjectId);
@@ -1023,6 +1556,18 @@ export const ItemPanel = ({
     });
   };
 
+  const openItemContextMenuAt = (trigger: HTMLElement, item: ItemRecord) => {
+    const targetIds = selectedIds.includes(item.id) ? selectedIds : [item.id];
+    if (!selectedIds.includes(item.id)) {
+      setSelectedIds([item.id]);
+      setSelectionAnchorId(item.id);
+    }
+    openContextMenuAt(trigger, itemContextActions(item, targetIds), {
+      title: `${item.matterCode || "事项"} · ${item.title}`,
+      description: targetIds.length > 1 ? `已选择 ${targetIds.length} 个事项` : undefined,
+    });
+  };
+
   useEffect(() => {
     if (!isWeekly) return;
     const handleClipboardShortcut = (event: globalThis.KeyboardEvent) => {
@@ -1079,7 +1624,7 @@ export const ItemPanel = ({
       ));
       await fetchData({ showLoading: false });
     } catch (error) {
-      alert(error instanceof Error ? error.message : "排序保存失败");
+      notify(error instanceof Error ? error.message : "排序保存失败", "error");
       await fetchData({ showLoading: false });
     } finally {
       setReordering(false);
@@ -1087,6 +1632,44 @@ export const ItemPanel = ({
       setItemDropTarget(null);
     }
   };
+
+  // 行组件通过稳定 ref 调用最新回调，避免因回调函数身份变化导致 React.memo 失效。
+  useEffect(() => {
+    const actions: ItemRowActions = {
+      selectSequence: (itemId, event) => selectFromSequence(itemId, event),
+      openEdit: (item, field) => openEdit(item, field),
+      rowContextMenu: (item, event) => openItemContextMenu(event, item),
+      rowContextMenuAt: (item, trigger) => openItemContextMenuAt(trigger, item),
+      startDrag: (itemId, event) => {
+        if (!canEdit || saving) return;
+        setDraggedItemId(itemId);
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", itemId);
+      },
+      dragOver: (itemId, event) => {
+        if (!draggedItemId || draggedItemId === itemId) return;
+        event.preventDefault();
+        setItemDropTarget({ id: itemId, position: getDropPosition(event) });
+      },
+      drop: (itemId, event) => {
+        event.preventDefault();
+        void reorderItems(itemId, itemDropTarget?.id === itemId ? itemDropTarget.position : "before");
+      },
+      dragEnd: () => {
+        setDraggedItemId(null);
+        setItemDropTarget(null);
+      },
+      previewField: (key, value) => previewDraftField(key, value),
+      updateField: (key, value) => updateDraft(key, value),
+      updateProgress: (progress) => updateDraftProgress(progress),
+      cancelEdit,
+      commitEdit: () => { void submitEdit(); },
+      selectChange: (key, value, item) => commitSelectChange(key, value, item),
+      openRisk: (risk) => setSelectedRisk(risk),
+      registerEditingRow: (element) => { activeEditRowRef.current = element; },
+    };
+    rowActionsRef.current = actions;
+  });
 
   if (!canView) {
     return (
@@ -1315,7 +1898,7 @@ export const ItemPanel = ({
               </TableHeader>
               <TableBody>
                 {draft && editingId === null && (
-                  <TableRow ref={activeEditRowRef} className="group h-8 align-top bg-primary/5" onBlurCapture={(event) => handleDraftBlur(event, "create")}>
+                  <TableRow ref={activeEditRowRef} className="group h-8 align-top bg-primary/5" onBlur={handleCreateBlur}>
                     <TableCell
                       className={`${FROZEN_CELL_CLASS} ${FROZEN_ACTIVE_ROW_BACKGROUND} w-[64px] min-w-[64px] max-w-[64px] text-xs text-muted-foreground`}
                       style={{ left: sequenceColumnLeft }}
@@ -1337,19 +1920,21 @@ export const ItemPanel = ({
                       style={{ left: titleColumnLeft }}
                     >
                       <div className="flex min-w-0 flex-col gap-1">
-                        <Input
+                        <InlineEditableInput
                           value={draft.title}
-                          onChange={(e) => updateDraft("title", e.target.value)}
-                          onKeyDown={handleCreateKeyDown}
+                          onCommit={(value) => updateDraft("title", value)}
+                          onPreviewChange={(value) => previewDraftField("title", value)}
+                          onCancel={cancelEdit}
                           className={cn(INLINE_INPUT_CLASS, validationErrors.includes("title") && "border-destructive ring-1 ring-destructive/30")}
                           placeholder="事项名称"
                           autoFocus
                         />
                         {validationErrors.includes("title") && <span className="text-[10px] text-destructive">请填写事项名称</span>}
-                        <Textarea
+                        <InlineEditableTextarea
                           value={draft.description}
-                          onChange={(e) => updateDraft("description", e.target.value)}
-                          onKeyDown={handleCreateKeyDown}
+                          onCommit={(value) => updateDraft("description", value)}
+                          onPreviewChange={(value) => previewDraftField("description", value)}
+                          onCancel={cancelEdit}
                           className={INLINE_TEXTAREA_CLASS}
                           placeholder="事项描述"
                         />
@@ -1469,18 +2054,20 @@ export const ItemPanel = ({
                       </Select>
                     </TableCell>
                     <TableCell className={ITEM_LONG_TEXT_CELL_CLASS}>
-                      <Textarea
+                      <InlineEditableTextarea
                         value={draft.issueAndAction}
-                        onChange={(e) => updateDraft("issueAndAction", e.target.value)}
-                        onKeyDown={handleCreateKeyDown}
+                        onCommit={(value) => updateDraft("issueAndAction", value)}
+                        onPreviewChange={(value) => previewDraftField("issueAndAction", value)}
+                        onCancel={cancelEdit}
                         className={ITEM_LONG_TEXT_EDITOR_CLASS}
                       />
                     </TableCell>
                     <TableCell className={ITEM_LONG_TEXT_CELL_CLASS}>
-                      <Textarea
+                      <InlineEditableTextarea
                         value={draft.dependency}
-                        onChange={(e) => updateDraft("dependency", e.target.value)}
-                        onKeyDown={handleCreateKeyDown}
+                        onCommit={(value) => updateDraft("dependency", value)}
+                        onPreviewChange={(value) => previewDraftField("dependency", value)}
+                        onCancel={cancelEdit}
                         className={ITEM_LONG_TEXT_EDITOR_CLASS}
                       />
                     </TableCell>
@@ -1491,344 +2078,24 @@ export const ItemPanel = ({
                 )}
                 {sorted.map((item, index) => {
                   const editing = editingId === item.id && draft?.id === item.id;
-                  const row = editing && draft ? draft : item;
-                  const startDev = diffDays(row.plannedStartDate, row.actualStartDate);
-                  const endDev = diffDays(row.plannedEndDate, row.actualEndDate);
-                  const showDev = startDev !== null || endDev !== null;
-                  const devText = (n: number | null) =>
-                    n === null ? null : n === 0 ? "0" : n > 0 ? `+${n}天` : `${n}天`;
-                  const isEditingField = (field: EditableField) => editing && editingField === field;
-                  const frozenRowBackground = editing
-                    ? FROZEN_ACTIVE_ROW_BACKGROUND
-                    : frozenDataRowBackground(selectedIds.includes(item.id));
                   return (
-                    <TableRow
+                    <ItemDataRow
                       key={item.id}
-                      ref={editing ? activeEditRowRef : undefined}
-                      data-table-row-id={item.id}
-                      draggable={canEdit && !editing && !saving}
-                      onDragStart={(event) => {
-                        if (!canEdit || editing) return;
-                        setDraggedItemId(item.id);
-                        event.dataTransfer.effectAllowed = "move";
-                        event.dataTransfer.setData("text/plain", item.id);
-                      }}
-                      onDragOver={(event) => {
-                        if (!draggedItemId || draggedItemId === item.id) return;
-                        event.preventDefault();
-                        setItemDropTarget({ id: item.id, position: getDropPosition(event) });
-                      }}
-                      onDrop={(event) => {
-                        event.preventDefault();
-                        void reorderItems(item.id, itemDropTarget?.id === item.id ? itemDropTarget.position : "before");
-                      }}
-                      onDragEnd={() => {
-                        setDraggedItemId(null);
-                        setItemDropTarget(null);
-                      }}
-                      onContextMenu={(event) => openItemContextMenu(event, item)}
-                      onBlurCapture={editing ? (event) => handleDraftBlur(event, "edit") : undefined}
-                      className={
-                        editing
-                          ? "group h-8 align-top bg-primary/5"
-                          : canEdit
-                            ? [
-                                "group h-8 cursor-grab align-top transition-[background,box-shadow,transform] duration-150 active:cursor-grabbing",
-                                "bg-transparent",
-                                "hover:bg-primary/5",
-                                selectedIds.includes(item.id) ? "bg-primary/10 ring-1 ring-inset ring-primary/35" : "",
-                                draggedItemId === item.id ? "scale-[0.995] opacity-45 shadow-lg" : "",
-                                itemDropTarget?.id === item.id && draggedItemId !== item.id && itemDropTarget.position === "before"
-                                  ? "translate-y-1 bg-primary/10 shadow-[inset_0_6px_0_hsl(var(--primary)/0.16),inset_0_2px_0_hsl(var(--primary))]"
-                                  : "",
-                                itemDropTarget?.id === item.id && draggedItemId !== item.id && itemDropTarget.position === "after"
-                                  ? "-translate-y-1 bg-primary/10 shadow-[inset_0_-6px_0_hsl(var(--primary)/0.16),inset_0_-2px_0_hsl(var(--primary))]"
-                                  : "",
-                              ].filter(Boolean).join(" ")
-                            : [
-                                "group h-8 align-top",
-                                "bg-transparent",
-                              ].join(" ")
-                      }
-                    >
-                      <TableCell
-                        className={cn(
-                          FROZEN_CELL_CLASS,
-                          frozenRowBackground,
-                          "w-[64px] min-w-[64px] max-w-[64px] cursor-pointer select-none text-xs tabular-nums text-muted-foreground",
-                          selectedIds.includes(item.id) && "!bg-primary/15 font-semibold text-primary",
-                        )}
-                        style={{ left: sequenceColumnLeft }}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          selectFromSequence(item.id, event);
-                        }}
-                        title="单击选择；Ctrl/Cmd 多选；Shift 连选"
-                      >
-                        {index + 1}
-                      </TableCell>
-                      {isWeekly && (
-                        <TableCell
-                          className={`${FROZEN_CELL_CLASS} ${frozenRowBackground} w-[120px] min-w-[120px] max-w-[120px] whitespace-nowrap`}
-                          style={{ left: matterCodeColumnLeft }}
-                        >
-                          <span className="font-mono text-[11px] font-semibold text-muted-foreground">
-                            {row.matterCode || "-"}
-                          </span>
-                        </TableCell>
-                      )}
-                      <TableCell
-                        className={`${FROZEN_EDGE_CELL_CLASS} ${frozenRowBackground} w-[320px] min-w-[320px] max-w-[320px]`}
-                        style={{ left: titleColumnLeft }}
-                      >
-                        {isEditingField("title") ? (
-                          <div className="min-w-0">
-                            <Input
-                              value={row.title}
-                              onChange={(e) => updateDraft("title", e.target.value)}
-                              onKeyDown={handleEditKeyDown}
-                              className={cn(INLINE_INPUT_CLASS, validationErrors.includes("title") && "border-destructive ring-1 ring-destructive/30")}
-                              placeholder="事项名称"
-                              autoFocus
-                            />
-                            {validationErrors.includes("title") && <span className="mt-1 block text-[10px] text-destructive">请填写事项名称</span>}
-                          </div>
-                        ) : isEditingField("description") ? (
-                          <div className="min-w-[220px]">
-                            <Textarea
-                              value={row.description}
-                              onChange={(e) => updateDraft("description", e.target.value)}
-                              onKeyDown={handleEditKeyDown}
-                              className={INLINE_TEXTAREA_CLASS}
-                              placeholder="事项描述"
-                              autoFocus
-                            />
-                          </div>
-                        ) : (
-                          <>
-                            <div
-                              className={cn(
-                                canEdit ? "cursor-pointer rounded px-1 py-0.5 font-medium text-xs leading-tight hover:bg-primary/10" : "font-medium text-xs leading-tight",
-                                item.progress >= 100 && "text-muted-foreground line-through",
-                              )}
-                              {...editTriggerProps(item, "title")}
-                            >
-                              {item.title}
-                            </div>
-                            <div
-                              className={canEdit ? "cursor-pointer rounded px-1 py-0.5 text-[10px] text-muted-foreground line-clamp-1 hover:bg-primary/10" : "text-[10px] text-muted-foreground line-clamp-1"}
-                              {...editTriggerProps(item, "description")}
-                              title={item.description || "填写详细事件内容"}
-                            >
-                              {item.description || "-"}
-                            </div>
-                          </>
-                        )}
-                      </TableCell>
-                      {isWeekly && (
-                        <TableCell>
-                          <HierarchicalMultiSelect
-                            options={taskSelectOptions}
-                            value={item.ganttTaskIds ?? []}
-                            onChange={(ids) => void commitSelectChange("ganttTaskIds", ids, item)}
-                            multiple
-                            applyOnClose
-                            disabled={!canEdit}
-                            placeholder="不关联"
-                            searchPlaceholder="搜索任务 ID、名称或类别"
-                            ariaLabel="关联任务"
-                            className={`${GHOST_SELECT_CLASS} min-w-[180px] !border-transparent !bg-transparent hover:!border-transparent hover:!bg-transparent focus-visible:!border-transparent focus-visible:!bg-transparent`}
-                            portalContainer={typeof document === "undefined" ? null : document.body}
-                          />
-                        </TableCell>
-                      )}
-                      <TableCell className="text-xs min-w-[150px]">
-                        <Select
-                          variant="ghost"
-                          value={item.owner}
-                          onChange={(e) => commitSelectChange("owner", e.target.value, item)}
-                          className={`${GHOST_SELECT_CLASS} w-[150px]`}
-                          disabled={!canEdit}
-                        >
-                          {getOwnerOptions(item.projectId, item.owner).map((ownerOption) => (
-                            <option key={ownerOption.personName} value={ownerOption.personName}>
-                              {ownerOption.label}
-                            </option>
-                          ))}
-                        </Select>
-                      </TableCell>
-                      <TableCell>
-                        <Select
-                          variant="ghost"
-                          value={item.priority}
-                          onChange={(e) => commitSelectChange("priority", e.target.value as ItemPriority, item)}
-                          className={cn(GHOST_SELECT_CLASS, "!w-[88px] !min-w-[88px] !max-w-[88px]")}
-                        >
-                          {Object.values(ItemPriority).map((priority) => (
-                            <option key={priority} value={priority}>{ITEM_PRIORITY_LABEL[priority]}</option>
-                          ))}
-                      </Select>
-                    </TableCell>
-                    <TableCell className={canEdit ? "cursor-pointer text-xs whitespace-nowrap hover:bg-primary/5" : "text-xs whitespace-nowrap"} {...editTriggerProps(item, "plannedStartDate")}>
-                      {isEditingField("plannedStartDate") ? (
-                          <Input
-                            type="date"
-                            value={formatDateInput(row.plannedStartDate)}
-                            onChange={(e) => updateDraft("plannedStartDate", e.target.value)}
-                            onKeyDown={handleEditKeyDown}
-                            className={`${INLINE_INPUT_CLASS} w-[122px]`}
-                            autoFocus
-                          />
-                        ) : DATE_CELL(item.plannedStartDate)}
-                      </TableCell>
-                      <TableCell className={canEdit ? "cursor-pointer text-xs whitespace-nowrap hover:bg-primary/5" : "text-xs whitespace-nowrap"} {...editTriggerProps(item, "plannedEndDate")}>
-                        {isEditingField("plannedEndDate") ? (
-                          <Input
-                            type="date"
-                            value={formatDateInput(row.plannedEndDate)}
-                            onChange={(e) => {
-                              updateDraft("plannedEndDate", e.target.value);
-                              updateDraft("dueDate", e.target.value);
-                            }}
-                            onKeyDown={handleEditKeyDown}
-                            className={`${INLINE_INPUT_CLASS} w-[122px]`}
-                            autoFocus
-                          />
-                        ) : DATE_CELL(item.plannedEndDate)}
-                      </TableCell>
-                      <TableCell className={canEdit ? "cursor-pointer text-xs whitespace-nowrap hover:bg-primary/5" : "text-xs whitespace-nowrap"} {...editTriggerProps(item, "actualStartDate")}>
-                        {isEditingField("actualStartDate") ? (
-                          <Input
-                            type="date"
-                            value={formatDateInput(row.actualStartDate)}
-                            onChange={(e) => updateDraft("actualStartDate", e.target.value)}
-                            onKeyDown={handleEditKeyDown}
-                            className={`${INLINE_INPUT_CLASS} w-[122px]`}
-                            autoFocus
-                          />
-                        ) : DATE_CELL(item.actualStartDate)}
-                      </TableCell>
-                      <TableCell className={canEdit ? "cursor-pointer text-xs whitespace-nowrap hover:bg-primary/5" : "text-xs whitespace-nowrap"} {...editTriggerProps(item, "actualEndDate")}>
-                        {isEditingField("actualEndDate") ? (
-                          <Input
-                            type="date"
-                            value={formatDateInput(row.actualEndDate)}
-                            onChange={(e) => updateDraft("actualEndDate", e.target.value)}
-                            onKeyDown={handleEditKeyDown}
-                            className={`${INLINE_INPUT_CLASS} w-[122px]`}
-                            autoFocus
-                          />
-                        ) : DATE_CELL(item.actualEndDate)}
-                      </TableCell>
-                      <TableCell className="text-xs whitespace-nowrap">
-                        {showDev ? (
-                          <div className="flex flex-col leading-tight">
-                            <span>起:{devText(startDev) ?? "-"}</span>
-                            <span>止:{devText(endDev) ?? "-"}</span>
-                          </div>
-                        ) : (
-                          "-"
-                        )}
-                      </TableCell>
-                      <TableCell className={canEdit ? "cursor-pointer hover:bg-primary/5" : undefined} {...editTriggerProps(item, "progress")}>
-                        {isEditingField("progress") ? (
-                          <div className="flex items-center gap-1">
-                            <Input
-                              type="number"
-                              min={0}
-                              max={100}
-                              value={itemProgressInputValue(row.progress)}
-                              onChange={(e) => updateDraftProgress(Math.min(100, Math.max(0, Number.parseInt(e.target.value, 10) || 0)))}
-                              onKeyDown={handleEditKeyDown}
-                              className={cn(`${INLINE_INPUT_CLASS} w-[64px]`, validationErrors.includes("progress") && "border-destructive ring-1 ring-destructive/30")}
-                              autoFocus
-                            />
-                            <span className="text-[10px] text-muted-foreground">%</span>
-                          </div>
-                        ) : (
-                          <div className="flex items-center gap-1">
-                            <div className="h-1.5 w-12 overflow-hidden rounded-full bg-muted">
-                              <div
-                                className={`h-full ${PROGRESS_BAR_COLOR(item.progress)}`}
-                                style={{ width: `${Math.min(100, Math.max(0, item.progress))}%` }}
-                              />
-                            </div>
-                            <span className="text-[10px] text-muted-foreground tabular-nums">{item.progress}%</span>
-                          </div>
-                        )}
-                      </TableCell>
-                      <TableCell>
-                        <ItemStatusReadout
-                          progress={row.progress}
-                          className="h-7 w-[92px] border-0 bg-transparent"
-                        />
-                      </TableCell>
-                      <TableCell>
-                        <Select
-                          variant="ghost"
-                          value={item.health}
-                          onChange={(e) => commitSelectChange("health", e.target.value as ItemHealth, item)}
-                          className={`${GHOST_SELECT_CLASS} w-[92px]`}
-                        >
-                          {Object.values(ItemHealth).map((health) => (
-                            <option key={health} value={health}>{ITEM_HEALTH_LABEL[health]}</option>
-                          ))}
-                        </Select>
-                      </TableCell>
-                      <TableCell className={cn(ITEM_LONG_TEXT_CELL_CLASS, canEdit && "cursor-pointer hover:bg-primary/5")} {...editTriggerProps(item, "issueAndAction")}>
-                        {isEditingField("issueAndAction") ? (
-                          <Textarea
-                            value={row.issueAndAction}
-                            onChange={(e) => updateDraft("issueAndAction", e.target.value)}
-                            onKeyDown={handleEditKeyDown}
-                            className={ITEM_LONG_TEXT_EDITOR_CLASS}
-                            autoFocus
-                          />
-                        ) : (
-                          <div className="line-clamp-2 min-w-0 break-words text-[10px] leading-4 [overflow-wrap:anywhere]" title={item.issueAndAction || undefined}>
-                            {item.issueAndAction || "-"}
-                          </div>
-                        )}
-                      </TableCell>
-                      <TableCell className={cn(ITEM_LONG_TEXT_CELL_CLASS, canEdit && "cursor-pointer hover:bg-primary/5")} {...editTriggerProps(item, "dependency")}>
-                        {isEditingField("dependency") ? (
-                          <Textarea
-                            value={row.dependency}
-                            onChange={(e) => updateDraft("dependency", e.target.value)}
-                            onKeyDown={handleEditKeyDown}
-                            className={ITEM_LONG_TEXT_EDITOR_CLASS}
-                            autoFocus
-                          />
-                        ) : (
-                          <div className="line-clamp-2 min-w-0 break-words text-[10px] leading-4 [overflow-wrap:anywhere]" title={item.dependency || undefined}>
-                            {item.dependency || "-"}
-                          </div>
-                        )}
-                      </TableCell>
-                      <TableCell className="w-[220px] min-w-[220px] max-w-[220px] overflow-hidden text-[11px]">
-                        {(item.linkedRisks ?? []).length > 0 ? (
-                          <div className="flex flex-wrap gap-1">
-                            {item.linkedRisks.map((risk) => (
-                              <button
-                                key={risk.id}
-                                type="button"
-                                draggable={false}
-                                className="inline-flex max-w-full items-center gap-1 rounded border border-border/70 bg-background/45 px-1.5 py-0.5 text-left text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:bg-primary/[0.07] hover:text-foreground"
-                                onPointerDown={(event) => event.stopPropagation()}
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  setSelectedRisk(risk);
-                                }}
-                                title={`查看 ${risk.riskCode} 风险详情`}
-                              >
-                                <span className="shrink-0 font-mono font-semibold text-primary">{risk.riskCode}</span>
-                                <span className="truncate">{risk.riskName}</span>
-                              </button>
-                            ))}
-                          </div>
-                        ) : "-"}
-                      </TableCell>
-                    </TableRow>
+                      item={item}
+                      index={index}
+                      editing={editing}
+                      editingField={editing ? editingField : null}
+                      draft={editing ? draft : null}
+                      isSelected={selectedIds.includes(item.id)}
+                      isDragging={draggedItemId === item.id}
+                      dropPosition={itemDropTarget?.id === item.id ? itemDropTarget.position : null}
+                      canEdit={canEdit}
+                      isWeekly={isWeekly}
+                      taskSelectOptions={taskSelectOptions}
+                      ownerOptionsByProjectId={ownerOptionsByProjectId}
+                      validationErrors={editing ? validationErrors : EMPTY_VALIDATION_ERRORS}
+                      actions={rowActions}
+                    />
                   );
                 })}
                 {sorted.length === 0 && !loading && (

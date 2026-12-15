@@ -9,6 +9,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableEmptyState, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useSystemFeedback } from "@/components/system-feedback-provider";
 import { api } from "@/lib/api-client";
 import { usePermission } from "@/lib/use-permission";
 
@@ -54,6 +55,7 @@ const badgeVariant = (status: string): "success" | "warning" | "secondary" | "de
 
 export function ProjectProcurementProcessPanel({ projectId }: { projectId: string }) {
   const { can } = usePermission();
+  const { notify } = useSystemFeedback();
   const canCreate = can("project-procurement:create");
   const canEdit = can("project-procurement:status-change");
   const [items, setItems] = useState<ProcurementItem[]>([]);
@@ -75,9 +77,9 @@ export function ProjectProcurementProcessPanel({ projectId }: { projectId: strin
       setItems(await api.get<ProcurementItem[]>(`/api/projects/${projectId}/procurement-items`));
     } catch (error) {
       setItems([]);
-      window.alert(error instanceof Error ? error.message : "加载采购条目失败");
+      notify(error instanceof Error ? error.message : "加载采购条目失败", "error");
     }
-  }, [projectId]);
+  }, [notify, projectId]);
 
   useEffect(() => {
     void reload();
@@ -99,7 +101,7 @@ export function ProjectProcurementProcessPanel({ projectId }: { projectId: strin
   const createManual = async () => {
     if (!manualDraft) return;
     if (!manualDraft.name.trim() || !manualDraft.unit.trim() || manualDraft.plannedQuantity <= 0 || manualDraft.unitPrice < 0) {
-      window.alert("请填写物料名称、单位、正数计划数量和非负单价。");
+      notify("请填写物料名称、单位、正数计划数量和非负单价。", "warning");
       return;
     }
     try {
@@ -108,7 +110,7 @@ export function ProjectProcurementProcessPanel({ projectId }: { projectId: strin
       setManualDraft(null);
       choose(created);
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : "新增采购条目失败");
+      notify(error instanceof Error ? error.message : "新增采购条目失败", "error");
     }
   };
 
@@ -129,7 +131,7 @@ export function ProjectProcurementProcessPanel({ projectId }: { projectId: strin
       setItems((current) => current.map((item) => item.id === saved.id ? saved : item));
       choose(saved);
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : "保存采购过程失败");
+      notify(error instanceof Error ? error.message : "保存采购过程失败", "error");
     }
   };
 

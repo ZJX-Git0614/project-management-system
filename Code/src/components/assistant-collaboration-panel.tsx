@@ -10,6 +10,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { useAuth } from "@/contexts/auth-context"
 import type { ProjectMember } from "@/domain/models"
 import { api } from "@/lib/api-client"
+import { isImeComposing } from "@/lib/keyboard-ime"
 import { cn } from "@/lib/utils"
 import { usePermission } from "@/lib/use-permission"
 
@@ -339,6 +340,7 @@ export function AssistantCollaborationPanel({ active, currentProjectId, fullScre
                 value={message}
                 onChange={(event) => setMessage(event.target.value)}
                 onKeyDown={(event) => {
+                  if (isImeComposing(event)) return
                   if (event.key === "Enter" && !event.shiftKey) {
                     event.preventDefault()
                     void sendMessage()

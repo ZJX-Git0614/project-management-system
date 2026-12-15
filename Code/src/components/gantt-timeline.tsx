@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { ProjectGanttTask, ProjectMember } from "@/domain/models";
 import type { GanttHierarchyDirection } from "@/lib/gantt-hierarchy";
+import { isImeComposing } from "@/lib/keyboard-ime";
 import {
   GANTT_COLUMN_LABELS,
   GANTT_COLUMN_MIN_WIDTHS,
@@ -1335,6 +1336,7 @@ const GanttTimelineContent = ({
 
   useEffect(() => {
     const clearOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key !== "Escape") return;
       clearTaskSelection();
       closeContextMenu();
@@ -1361,6 +1363,7 @@ const GanttTimelineContent = ({
       closeContextMenu();
     };
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") closeContextMenu();
     };
     window.addEventListener("click", closeOnPointer);
@@ -2877,6 +2880,7 @@ const DurationDaysInput = ({
       }}
       onBlur={commit}
       onKeyDown={(event) => {
+        if (isImeComposing(event)) return;
         if (event.key === "Enter") event.currentTarget.blur();
         // The focus handler intentionally ghosts the old value. Mark either deletion
         // key as an edit even when React has not committed that cleared draft yet.
@@ -2941,6 +2945,7 @@ const ActualWorkHoursInput = ({
       }}
       onBlur={commit}
       onKeyDown={(event) => {
+        if (isImeComposing(event)) return;
         if (event.key === "Enter") event.currentTarget.blur();
         if (event.key === "Escape") {
           setEditing(false);
@@ -3162,6 +3167,7 @@ const EditableTaskRow = ({
   }, [calendarMode, row]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement | HTMLSelectElement>) => {
+    if (isImeComposing(event)) return;
     if (event.key === "Enter") {
       event.currentTarget.blur();
     }
@@ -3265,6 +3271,7 @@ const EditableTaskRow = ({
         }}
         onClick={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
+          if (isImeComposing(event)) return;
           if (event.key === "Enter" || event.key === " ") event.preventDefault();
         }}
         className={cn(

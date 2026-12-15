@@ -12,6 +12,7 @@ import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { isImeComposing } from "@/lib/keyboard-ime";
 
 export type FeedbackTone = "success" | "warning" | "error" | "info";
 
@@ -41,6 +42,12 @@ type SystemFeedbackContextValue = {
 };
 
 const SystemFeedbackContext = createContext<SystemFeedbackContextValue | null>(null);
+
+// 测试环境无 Provider 时使用的稳定兜底，避免 useCallback 依赖每次渲染变化。
+const testSystemFeedbackFallback: SystemFeedbackContextValue = {
+  notify: () => {},
+  requestText: async () => null,
+};
 
 const inferTone = (message: string): FeedbackTone => {
   if (/失败|错误|不存在|不能|无权限|不可|异常/.test(message)) return "error";
@@ -158,6 +165,7 @@ export function SystemFeedbackProvider({ children }: { children: React.ReactNode
               placeholder={promptState.placeholder}
               onChange={(event) => setPromptValue(event.target.value)}
               onKeyDown={(event) => {
+                if (isImeComposing(event)) return;
                 if (event.key === "Escape") closePrompt(null);
                 if (event.key === "Enter" && (!promptState.required || promptValue.trim())) {
                   closePrompt(promptValue.trim());
@@ -183,11 +191,6 @@ export function SystemFeedbackProvider({ children }: { children: React.ReactNode
 export function useSystemFeedback(): SystemFeedbackContextValue {
   const context = useContext(SystemFeedbackContext);
   if (context) return context;
-  if (process.env.NODE_ENV === "test") {
-    return {
-      notify: () => {},
-      requestText: async () => null,
-    };
-  }
+  if (process.env.NODE_ENV === "test") return testSystemFeedbackFallback;
   throw new Error("useSystemFeedback must be used within SystemFeedbackProvider");
 }

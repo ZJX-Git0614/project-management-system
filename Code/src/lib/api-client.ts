@@ -1,5 +1,8 @@
 const TOKEN_KEY = "pms-auth-token"
 const USER_KEY = "pms-auth-user"
+const CURRENT_PROJECT_STORAGE_KEY = "pms.currentProjectId"
+/** 跨账号切换时必须清理的浏览器会话缓存前缀（当前项目选择、模块撤销栈、甘特历史等）。 */
+const SESSION_CACHE_PREFIXES = ["pms.", "ceastar:module-history", "ceastar:gantt-history"] as const
 
 interface StoredUser {
   id: string
@@ -30,9 +33,32 @@ function saveAuth(token: string, user: StoredUser) {
   localStorage.setItem(USER_KEY, JSON.stringify(user))
 }
 
+function clearSessionCaches() {
+  if (typeof window === "undefined") return
+  try {
+    const removable: string[] = []
+    for (let index = 0; index < window.sessionStorage.length; index += 1) {
+      const key = window.sessionStorage.key(index)
+      if (key && SESSION_CACHE_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+        removable.push(key)
+      }
+    }
+    removable.forEach((key) => window.sessionStorage.removeItem(key))
+  } catch {
+    // 隐私模式或受限环境下的 sessionStorage 异常不应阻塞登出。
+  }
+}
+
 function clearAuth() {
   localStorage.removeItem(TOKEN_KEY)
   localStorage.removeItem(USER_KEY)
+  // P1.5：同一浏览器切换账号后不得残留上一账号的项目选择与模块撤销栈缓存。
+  try {
+    localStorage.removeItem(CURRENT_PROJECT_STORAGE_KEY)
+  } catch {
+    // 忽略 localStorage 不可用的情况。
+  }
+  clearSessionCaches()
 }
 
 export interface ApiError {
@@ -216,6 +242,7 @@ export const api = {
   saveAuth,
   clearAuth,
   login: async (username: string, password: string) => {
+    const previousUser = getStoredUser()
     const result = await request<{
       token: string
       user: StoredUser
@@ -223,6 +250,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ username, password }),
     })
+    if (previousUser?.id && previousUser.id !== result.user.id) {
+      // 登录另一个账号时即使此前未显式登出，也清理上一账号的会话缓存。
+      try {
+        localStorage.removeItem(CURRENT_PROJECT_STORAGE_KEY)
+      } catch {
+        // 忽略 localStorage 不可用的情况。
+      }
+      clearSessionCaches()
+    }
     saveAuth(result.token, result.user)
     return result.user
   },

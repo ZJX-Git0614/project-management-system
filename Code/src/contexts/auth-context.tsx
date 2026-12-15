@@ -66,11 +66,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(() => {
     setUser(null)
-    if (typeof window !== "undefined") {
-      Object.keys(window.sessionStorage)
-        .filter((key) => key.startsWith("ceastar:gantt-history:"))
-        .forEach((key) => window.sessionStorage.removeItem(key))
-    }
+    // P1.5：api.logout() -> clearAuth() 统一清理当前项目选择与 sessionStorage 中的
+    // pms.* / 模块撤销栈 / 甘特历史缓存，避免登出或切换账号后残留上一账号数据。
     api.logout()
   }, [])
 

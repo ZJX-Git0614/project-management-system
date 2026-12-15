@@ -20,6 +20,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useAuth } from "@/contexts/auth-context";
 import { usePermission } from "@/lib/use-permission";
 import { api } from "@/lib/api-client";
+import { subscribeProjectDataChanged } from "@/lib/project-data-events";
 import type { Project } from "@/domain/models";
 
 const STORAGE_KEY = "pms.currentProjectId";
@@ -70,13 +71,13 @@ export const useCurrentProjectLogic = (): CurrentProjectApi => {
   const [loading, setLoading] = useState(true);
 
   // 1. 拉取项目列表
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (options?: { silent?: boolean }) => {
     if (!user) {
       setRawProjects([]);
       setLoading(false);
       return;
     }
-    setLoading(true);
+    if (!options?.silent) setLoading(true);
     try {
       const data = await api.get<RawProject[]>("/api/projects");
       setRawProjects(Array.isArray(data) ? data : []);
@@ -88,7 +89,7 @@ export const useCurrentProjectLogic = (): CurrentProjectApi => {
   }, [user]);
 
   useEffect(() => {
-    void Promise.resolve().then(refresh);
+    void Promise.resolve().then(() => refresh());
   }, [refresh]);
 
   // 2. 派生：可见范围
@@ -111,6 +112,11 @@ export const useCurrentProjectLogic = (): CurrentProjectApi => {
     }
     return null;
   }, [allVisibleProjects, storedId]);
+
+  // 佳佳助手修改项目状态 / 基础信息后静默刷新项目头与可见项目范围。
+  useEffect(() => subscribeProjectDataChanged(["project"], currentProjectId, () => {
+    void refresh({ silent: true });
+  }), [currentProjectId, refresh]);
 
   // 注：自动清理"已删除项目的 localStorage"逻辑已移除
   // 原 effect（line 115-127）会与 setCurrentProject 产生 race condition（effect 读到的 currentProjectId 是

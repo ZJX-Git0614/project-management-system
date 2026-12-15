@@ -22,6 +22,7 @@ import { api } from "@/lib/api-client";
 import { PROJECT_DOCUMENT_DIRECTORIES } from "@/lib/project-document-directories";
 import { cn } from "@/lib/utils";
 import { useConfirm } from "@/components/confirm-provider";
+import { useSystemFeedback } from "@/components/system-feedback-provider";
 import { usePermission } from "@/lib/use-permission";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -58,6 +59,7 @@ function formatUploadTime(value: string): string {
 
 export function ProjectDocumentListPanel({ projectId, projectStatus }: ProjectDocumentListPanelProps) {
   const confirm = useConfirm();
+  const { notify } = useSystemFeedback();
   const { can } = usePermission();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [documents, setDocuments] = useState<ProjectDocumentFile[]>([]);
@@ -225,7 +227,7 @@ export function ProjectDocumentListPanel({ projectId, projectStatus }: ProjectDo
       anchor.click();
       URL.revokeObjectURL(objectUrl);
     } catch (error) {
-      alert(error instanceof Error ? error.message : "下载失败");
+      notify(error instanceof Error ? error.message : "下载失败", "error");
     } finally {
       setDownloadingId(null);
     }
@@ -240,7 +242,7 @@ export function ProjectDocumentListPanel({ projectId, projectStatus }: ProjectDo
       await api.delete(`/api/projects/${projectId}/documents/${document.id}`);
       setDocuments((current) => current.filter((item) => item.id !== document.id));
     } catch (error) {
-      alert(error instanceof Error ? error.message : "删除失败");
+      notify(error instanceof Error ? error.message : "删除失败", "error");
     } finally {
       setDeletingId(null);
     }

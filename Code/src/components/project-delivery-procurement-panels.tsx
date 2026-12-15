@@ -5,7 +5,9 @@ import { Download, FilePlus2, Link2, Pencil, Plus, RefreshCw, Save, Trash2 } fro
 import { api } from "@/lib/api-client";
 import { usePermission } from "@/lib/use-permission";
 import { useConfirm } from "@/components/confirm-provider";
+import { useSystemFeedback } from "@/components/system-feedback-provider";
 import { escapeSpreadsheetCsvCell } from "@/lib/project-delivery-procurement";
+import { isImeComposing } from "@/lib/keyboard-ime";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -30,6 +32,7 @@ const useProjectData = <T,>(path: string, fallback: T[]) => {
 export function ProjectDeliverableListPanel({ projectId }: { projectId: string }) {
   const { can } = usePermission();
   const confirm = useConfirm();
+  const { notify } = useSystemFeedback();
   const canCreate = can("project-deliverables:create");
   const canEdit = can("project-deliverables:edit");
   const canDelete = can("project-deliverables:delete");
@@ -50,7 +53,7 @@ export function ProjectDeliverableListPanel({ projectId }: { projectId: string }
       data.setRows((rows) => isNew ? [...rows, saved] : rows.map((row) => row.id === saved.id ? saved : row));
       setDraft(null);
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : `${isNew ? "新增" : "更新"}交付物失败`);
+      notify(error instanceof Error ? error.message : `${isNew ? "新增" : "更新"}交付物失败`, "error");
     }
   };
   const archive = async (item: Deliverable) => {
@@ -60,7 +63,7 @@ export function ProjectDeliverableListPanel({ projectId }: { projectId: string }
       data.setRows((rows) => rows.filter((row) => row.id !== item.id));
       if (draft?.id === item.id) setDraft(null);
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : "归档交付物失败");
+      notify(error instanceof Error ? error.message : "归档交付物失败", "error");
     }
   };
 
@@ -89,7 +92,7 @@ export function ProjectDeliverableListPanel({ projectId }: { projectId: string }
           <TableBody>
             {draft && <TableRow>
               <TableCell>{draft.id.startsWith("draft-") ? "新建" : "编辑"}</TableCell>
-              <TableCell><Input autoFocus className="h-7 text-xs" placeholder="必填" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} onKeyDown={(e) => e.key === "Enter" && void save()} /></TableCell>
+              <TableCell><Input autoFocus className="h-7 text-xs" placeholder="必填" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} onKeyDown={(e) => { if (isImeComposing(e)) return; if (e.key === "Enter") void save(); }} /></TableCell>
               <TableCell><Input type="number" min={1} className="h-7 w-20 text-xs" value={draft.quantity} onChange={(e) => setDraft({ ...draft, quantity: Number(e.target.value) })} /></TableCell>
               <TableCell><Input className="h-7 w-16 text-xs" value={draft.unit} onChange={(e) => setDraft({ ...draft, unit: e.target.value })} /></TableCell>
               <TableCell><Select className="h-7 text-xs" value={draft.type} onChange={(e) => setDraft({ ...draft, type: e.target.value as Deliverable["type"] })}><option>软件</option><option>硬件</option></Select></TableCell>
@@ -114,10 +117,11 @@ export function ProjectDeliverableListPanel({ projectId }: { projectId: string }
 }
 
 export function ProjectDeliveryStatusPanel({ projectId }: { projectId: string }) {
+  const { notify } = useSystemFeedback();
   const { can } = usePermission(); const canChangeStatus = can("project-delivery-status:status-change");
   const data = useProjectData<Deliverable>(`/api/projects/${projectId}/deliverables`, []); const [selected, setSelected] = useState<Deliverable | null>(null); const [status, setStatus] = useState("DRAFT");
   const [gitUrl, setGitUrl] = useState(""); const [gitRef, setGitRef] = useState(""); const [hasPrototype, setHasPrototype] = useState(false); const [prototypeQuantity, setPrototypeQuantity] = useState(0); const [massProductionQuantity, setMassProductionQuantity] = useState(0);
-  const save = async () => { if (!selected) return; const payload = selected.type === "软件" ? { lifecycleStatus: status, gitUrl, gitRef } : { lifecycleStatus: status, hasPrototype, prototypeQuantity, massProductionQuantity }; try { const saved = await api.put<Deliverable>(`/api/projects/${projectId}/deliverables/${selected.id}/status`, payload); setSelected(saved); data.setRows((rows) => rows.map((r) => r.id === selected.id ? saved : r)); } catch (error) { window.alert(error instanceof Error ? error.message : "保存交付物状态失败"); } };
+  const save = async () => { if (!selected) return; const payload = selected.type === "软件" ? { lifecycleStatus: status, gitUrl, gitRef } : { lifecycleStatus: status, hasPrototype, prototypeQuantity, massProductionQuantity }; try { const saved = await api.put<Deliverable>(`/api/projects/${projectId}/deliverables/${selected.id}/status`, payload); setSelected(saved); data.setRows((rows) => rows.map((r) => r.id === selected.id ? saved : r)); } catch (error) { notify(error instanceof Error ? error.message : "保存交付物状态失败", "error"); } };
   return <Card><CardHeader><CardTitle>交付物状态管理</CardTitle><CardDescription>按交付物维护进展、验收准备和软件/硬件专属资料。</CardDescription></CardHeader><CardContent className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px]"><Table><TableHeader><TableRow><TableHead>交付物</TableHead><TableHead>类型</TableHead><TableHead>当前状态</TableHead><TableHead>更新</TableHead></TableRow></TableHeader><TableBody>{data.rows.length === 0 ? <TableEmptyState colSpan={4}>暂无交付物，请先在交付物清单创建记录。</TableEmptyState> : data.rows.map((r) => <TableRow key={r.id}><TableCell>{r.name}</TableCell><TableCell>{r.type}</TableCell><TableCell><Badge variant={badgeVariant(r.lifecycleStatus) as "success" | "warning" | "secondary"}>{statusLabels[r.lifecycleStatus ?? "DRAFT"] ?? "草稿"}</Badge></TableCell><TableCell>{canChangeStatus && <Button variant="ghost" size="sm" onClick={() => { setSelected(r); setStatus(r.lifecycleStatus ?? "DRAFT"); setGitUrl(r.gitUrl ?? ""); setGitRef(r.gitRef ?? ""); setHasPrototype(Boolean(r.hasPrototype)); setPrototypeQuantity(r.prototypeQuantity ?? 0); setMassProductionQuantity(r.massProductionQuantity ?? r.quantity); }}>编辑状态</Button>}</TableCell></TableRow>)}</TableBody></Table>{selected ? <div className="rounded-lg border border-border/70 p-4"><div className="mb-3 text-sm font-semibold">{selected.name} · {selected.type}</div><label className="mb-1 block text-xs text-muted-foreground">当前状态</label><Select value={status} onChange={(e) => setStatus(e.target.value)}><option value="DRAFT">草稿</option><option value="IN_PROGRESS">进行中</option><option value="READY_FOR_REVIEW">待评审</option><option value="ACCEPTED">验收通过</option><option value="DELIVERED">已交付</option><option value="REJECTED">退回</option><option value="CANCELLED">已取消</option></Select>{selected.type === "软件" ? <div className="mt-3 space-y-2"><Input placeholder="代码版本 Git 地址（待评审必填）" value={gitUrl} onChange={(e) => setGitUrl(e.target.value)} /><Input placeholder="Tag / 分支 / Commit（可选）" value={gitRef} onChange={(e) => setGitRef(e.target.value)} /></div> : <div className="mt-3 space-y-2"><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={hasPrototype} onChange={(e) => setHasPrototype(e.target.checked)} />有样机</label>{hasPrototype && <Input type="number" min={1} placeholder="样机数量" value={prototypeQuantity} onChange={(e) => setPrototypeQuantity(Number(e.target.value))} />}<Input type="number" min={0} placeholder="量产数量" value={massProductionQuantity} onChange={(e) => setMassProductionQuantity(Number(e.target.value))} /><div className="text-xs text-muted-foreground">{selected.bomReady && selected.cableListReady ? "BOM 与线缆清单已就绪" : "待补充有效 BOM 与线缆清单版本"}</div></div>}<Button className="mt-3 w-full" size="sm" onClick={() => void save()}>保存状态</Button><div className="mt-3 text-xs text-muted-foreground">{selected.type === "软件" ? "软件交付物需补充 Git 地址后方可进入待评审。" : "硬件交付物需具备有效 BOM 与线缆清单版本。"}</div></div> : <div className="flex items-center justify-center rounded-lg border border-dashed border-border p-8 text-xs text-muted-foreground">选择交付物查看状态详情</div>}</CardContent></Card>;
 }
 
@@ -126,6 +130,7 @@ function exportCsv(rows: Deliverable[]) { const csv = [["交付物名称", "数�
 export function ProjectHardwareMaterialsPanel({ projectId }: { projectId: string }) {
   const { can } = usePermission();
   const confirm = useConfirm();
+  const { notify } = useSystemFeedback();
   const canEdit = can("project-delivery-status:upload-material-list");
   const canPublish = can("project-delivery-status:publish-material-revision");
   const canSync = can("project-procurement:sync-bom");
@@ -151,9 +156,9 @@ export function ProjectHardwareMaterialsPanel({ projectId }: { projectId: string
       setRevisions(await api.get<MaterialRevision[]>(`/api/projects/${projectId}/deliverables/${selectedId}/materials`));
     } catch (error) {
       setRevisions([]);
-      window.alert(error instanceof Error ? error.message : "加载物料版本失败");
+      notify(error instanceof Error ? error.message : "加载物料版本失败", "error");
     }
-  }, [projectId, selectedId]);
+  }, [notify, projectId, selectedId]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -188,7 +193,7 @@ export function ProjectHardwareMaterialsPanel({ projectId }: { projectId: string
       }
       setItemsText(parsed.map((row) => [row.materialCode, row.name, row.specification, row.unit, row.quantity].join("|")).join("\n"));
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : "导入物料清单失败");
+      notify(error instanceof Error ? error.message : "导入物料清单失败", "error");
     }
   };
 
@@ -199,7 +204,7 @@ export function ProjectHardwareMaterialsPanel({ projectId }: { projectId: string
       return { materialCode, name, specification, unit, quantityPerUnit: Number(quantity), sortOrder: index };
     });
     if (!items.length) {
-      window.alert("请至少录入一条物料；每行格式为：物料编码|名称|规格|单位|单台用量。");
+      notify("请至少录入一条物料；每行格式为：物料编码|名称|规格|单位|单台用量。", "warning");
       return;
     }
     try {
@@ -215,7 +220,7 @@ export function ProjectHardwareMaterialsPanel({ projectId }: { projectId: string
       await loadRevisions();
       await deliverables.reload();
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : "保存物料版本失败");
+      notify(error instanceof Error ? error.message : "保存物料版本失败", "error");
     }
   };
 
@@ -225,16 +230,16 @@ export function ProjectHardwareMaterialsPanel({ projectId }: { projectId: string
       const accepted = await confirm(`BOM 同步差异预览：新增 ${preview.createdCount} 条、更新 ${preview.updatedCount} 条、取消 ${preview.cancelledCount} 条、锁定 ${preview.lockedCount} 条。\n\n锁定条目不会被覆盖。确认按此预览执行同步吗？`);
       if (!accepted) return;
       const result = await api.post<{ createdCount: number; updatedCount: number; cancelledCount: number; locked: string[] }>(`/api/projects/${projectId}/procurement-items/sync`, { sourceRevisionId: revision.id, confirmed: true, previewToken: preview.previewToken });
-      window.alert(`同步完成：新增 ${result.createdCount} 条，更新 ${result.updatedCount} 条，取消 ${result.cancelledCount} 条${result.locked.length ? `；${result.locked.length} 条已有采购事实，保持不变。` : "。"}`);
+      notify(`同步完成：新增 ${result.createdCount} 条，更新 ${result.updatedCount} 条，取消 ${result.cancelledCount} 条${result.locked.length ? `；${result.locked.length} 条已有采购事实，保持不变。` : "。"}`, "success");
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : "同步采购失败");
+      notify(error instanceof Error ? error.message : "同步采购失败", "error");
     }
   };
 
   const publishRevision = async (revision: MaterialRevision) => {
     const documentId = revision.sourceDocumentFile?.id ?? sourceDocumentFileId;
     if (!documentId) {
-      window.alert("请选择要关联的已上传项目文档后再发布。");
+      notify("请选择要关联的已上传项目文档后再发布。", "warning");
       return;
     }
     try {
@@ -242,7 +247,7 @@ export function ProjectHardwareMaterialsPanel({ projectId }: { projectId: string
       await loadRevisions();
       await deliverables.reload();
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : "发布物料版本失败");
+      notify(error instanceof Error ? error.message : "发布物料版本失败", "error");
     }
   };
 

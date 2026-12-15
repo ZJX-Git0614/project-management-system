@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, type FocusEvent, type KeyboardEvent, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, memo, type FocusEvent, type KeyboardEvent, type MouseEvent as ReactMouseEvent, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ClipboardPaste, Copy, Pencil, Plus, Redo2, Scissors, Trash2, Undo2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -29,10 +29,19 @@ import type {
   ProjectBudgetCategory,
   ProjectBudgetItem,
 } from "@/domain/models";
-import { TableContextMenu, type TableContextMenuAction, useTableContextMenu } from "@/components/table-context-menu";
+import {
+  TableContextMenu,
+  TableRowMenuTrigger,
+  type TableContextMenuAction,
+  useTableContextMenu,
+} from "@/components/table-context-menu";
+import { useSystemFeedback } from "@/components/system-feedback-provider";
+import { isImeComposing } from "@/lib/keyboard-ime";
+import { subscribeProjectDataChanged } from "@/lib/project-data-events";
 import { cn } from "@/lib/utils";
 import { useModuleHistory } from "@/lib/use-module-history";
 import { useCommitOnOutsidePointer } from "@/lib/use-commit-on-outside-pointer";
+import { InlineEditableInput } from "@/components/inline-editable-input";
 
 interface ProjectBudgetPanelProps {
   projectId: string;
@@ -46,11 +55,13 @@ type CategoryWithMeta = ProjectBudgetCategory & {
 
 type RunBudgetAction = <T>(label: string, targetIds: string[], action: () => Promise<T>) => Promise<T>;
 const BudgetHistoryContext = createContext<RunBudgetAction>(async (_label, _targetIds, action) => action());
+const BudgetEditingContext = createContext<(id: string, editing: boolean) => void>(() => {});
 
 const handleBudgetRowKeyDown = (
   event: KeyboardEvent<HTMLElement>,
   cancel: () => void,
 ) => {
+  if (isImeComposing(event)) return;
   if (event.key === "Escape") {
     event.preventDefault();
     cancel();
@@ -66,6 +77,16 @@ const handleBudgetRowBlur = (event: FocusEvent<HTMLElement>, submit: () => void 
   const nextTarget = event.relatedTarget instanceof HTMLElement ? event.relatedTarget : null;
   if (nextTarget && event.currentTarget.contains(nextTarget)) return;
   void submit();
+};
+
+/** 把子表格的行内编辑状态上报给 ProjectBudgetPanel，用于延迟外部刷新。 */
+const useBudgetInlineEditingReporter = (editing: boolean) => {
+  const reportEditing = useContext(BudgetEditingContext);
+  const reporterId = useId();
+  useEffect(() => {
+    reportEditing(reporterId, editing);
+    return () => reportEditing(reporterId, false);
+  }, [editing, reportEditing, reporterId]);
 };
 
 type BudgetClipboard = {
@@ -95,6 +116,7 @@ const useBudgetRowStructure = ({
   onChanged: () => void | Promise<void>;
 }) => {
   const runAction = useContext(BudgetHistoryContext);
+  const { notify } = useSystemFeedback();
   const [clipboard, setClipboard] = useState<BudgetClipboard | null>(null);
 
   useEffect(() => {
@@ -113,7 +135,7 @@ const useBudgetRowStructure = ({
     const sourceItemIds = operation === "INSERT" ? [] : clipboard ? [clipboard.itemId] : [];
     if (operation !== "INSERT" && (!clipboard || clipboard.projectId !== projectId || clipboard.categoryId !== category.id)) return;
     if (operation === "MOVE" && sourceItemIds.includes(anchorItemId)) {
-      alert("剪切的预算条目不能粘贴到自身，请选择其他目标行");
+      notify("剪切的预算条目不能粘贴到自身，请选择其他目标行", "warning");
       return;
     }
     const label = operation === "INSERT" ? "插入预算条目" : operation === "COPY" ? "复制粘贴预算条目" : "剪切移动预算条目";
@@ -133,7 +155,7 @@ const useBudgetRowStructure = ({
       if (operation === "MOVE") setClipboard(null);
       await onChanged();
     } catch (error) {
-      alert(error instanceof Error ? error.message : `${label}失败`);
+      notify(error instanceof Error ? error.message : `${label}失败`, "error");
     }
   };
 
@@ -215,6 +237,187 @@ const budgetDeleteMessage = (item: ProjectBudgetItem) => {
   return `确认删除「${target}」？\n当前与以下 WBS 任务存在关联：${links}\n删除后这些任务将自动改为不关联状态；撤销删除可恢复关联。`;
 };
 
+// ================ 预算静态行（React.memo 渲染隔离） ================
+type BudgetRowMouseEvent = ReactMouseEvent<HTMLTableRowElement>;
+
+interface BudgetStaticRowActions {
+  startEdit: (item: ProjectBudgetItem) => void;
+  rowContextMenu: (item: ProjectBudgetItem, event: BudgetRowMouseEvent) => void;
+  rowContextMenuAt: (item: ProjectBudgetItem, trigger: HTMLElement) => void;
+}
+
+/** 静态行使用稳定身份回调，内部在事件发生时读取最新实现，避免 React.memo 失效。 */
+const useBudgetStaticActions = (build: () => BudgetStaticRowActions): BudgetStaticRowActions => {
+  const latestRef = useRef<BudgetStaticRowActions>(undefined as unknown as BudgetStaticRowActions);
+  useEffect(() => {
+    latestRef.current = build();
+  });
+  return useMemo<BudgetStaticRowActions>(() => {
+    const latest = () => latestRef.current;
+    return {
+      startEdit: (item) => latest().startEdit(item),
+      rowContextMenu: (item, event) => latest().rowContextMenu(item, event),
+      rowContextMenuAt: (item, trigger) => latest().rowContextMenuAt(item, trigger),
+    };
+  }, []);
+};
+
+const budgetSequenceCell = (
+  item: ProjectBudgetItem,
+  index: number,
+  actions: BudgetStaticRowActions,
+) => (
+  <TableCell className="p-2 text-xs text-muted-foreground">
+    <div className="flex items-center justify-between gap-1">
+      <span>{index + 1}</span>
+      <TableRowMenuTrigger
+        label={`打开预算条目「${budgetItemLabel(item)}」操作菜单`}
+        onOpen={(trigger) => actions.rowContextMenuAt(item, trigger)}
+      />
+    </div>
+  </TableCell>
+);
+
+interface BudgetStaticRowProps {
+  item: ProjectBudgetItem;
+  index: number;
+  canEdit: boolean;
+  actions: BudgetStaticRowActions;
+}
+
+export const ManpowerStaticRow = memo(function ManpowerStaticRow({
+  item,
+  index,
+  canEdit,
+  actions,
+}: BudgetStaticRowProps) {
+  const subtotal = item.personMonths * item.monthlyCostPerPerson;
+  return (
+    <TableRow
+      data-table-row-id={item.id}
+      className="group"
+      onContextMenu={(event) => actions.rowContextMenu(item, event)}
+    >
+      {budgetSequenceCell(item, index, actions)}
+      <TableCell className="cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {item.groupName}
+      </TableCell>
+      <TableCell className="font-medium cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {item.person}
+      </TableCell>
+      <TableCell className="tabular-nums cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {item.personMonths}
+      </TableCell>
+      <TableCell className="tabular-nums cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {formatAmount(item.monthlyCostPerPerson)}
+      </TableCell>
+      <TableCell className="p-2 text-right text-xs font-semibold tabular-nums">
+        {formatAmount(subtotal)}
+      </TableCell>
+      <TableCell className="cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {item.remark}
+      </TableCell>
+    </TableRow>
+  );
+});
+
+export const PurchaseStaticRow = memo(function PurchaseStaticRow({
+  item,
+  index,
+  canEdit,
+  actions,
+}: BudgetStaticRowProps) {
+  const sample = item.unitPrice * item.sampleQuantity;
+  const production = item.unitPrice * item.productionQuantity;
+  return (
+    <TableRow
+      data-table-row-id={item.id}
+      className="group"
+      onContextMenu={(event) => actions.rowContextMenu(item, event)}
+    >
+      {budgetSequenceCell(item, index, actions)}
+      <TableCell className="font-medium cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {item.title}
+      </TableCell>
+      <TableCell className="tabular-nums cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {formatAmount(item.unitPrice)}
+      </TableCell>
+      <TableCell className="tabular-nums cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {item.sampleQuantity}
+      </TableCell>
+      <TableCell className="p-2 text-right text-xs tabular-nums">{formatAmount(sample)}</TableCell>
+      <TableCell className="tabular-nums cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {item.productionQuantity}
+      </TableCell>
+      <TableCell className="p-2 text-right text-xs tabular-nums">{formatAmount(production)}</TableCell>
+      <TableCell className="p-2 text-right text-xs font-semibold tabular-nums">{formatAmount(sample + production)}</TableCell>
+      <TableCell className="cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {item.remark}
+      </TableCell>
+    </TableRow>
+  );
+});
+
+export const OtherStaticRow = memo(function OtherStaticRow({
+  item,
+  index,
+  canEdit,
+  actions,
+}: BudgetStaticRowProps) {
+  return (
+    <TableRow
+      data-table-row-id={item.id}
+      className="group"
+      onContextMenu={(event) => actions.rowContextMenu(item, event)}
+    >
+      {budgetSequenceCell(item, index, actions)}
+      <TableCell className="font-medium cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {item.title}
+      </TableCell>
+      <TableCell className="p-2 text-right text-xs font-semibold tabular-nums cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {formatAmount(item.amount)}
+      </TableCell>
+      <TableCell className="cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {item.remark}
+      </TableCell>
+    </TableRow>
+  );
+});
+
+export const RateStaticRow = memo(function RateStaticRow({
+  item,
+  index,
+  canEdit,
+  actions,
+}: BudgetStaticRowProps) {
+  const outOfRange = item.currentRate < item.minRate || item.currentRate > item.maxRate;
+  return (
+    <TableRow
+      data-table-row-id={item.id}
+      className="group"
+      onContextMenu={(event) => actions.rowContextMenu(item, event)}
+    >
+      {budgetSequenceCell(item, index, actions)}
+      <TableCell className="font-medium cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {item.title}
+      </TableCell>
+      <TableCell className="text-right text-xs tabular-nums cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {formatPercent(item.minRate)}
+      </TableCell>
+      <TableCell className="text-right text-xs tabular-nums cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {formatPercent(item.maxRate)}
+      </TableCell>
+      <TableCell className="text-right text-xs font-semibold tabular-nums cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        <span className={outOfRange ? "text-red-600" : ""}>{formatPercent(item.currentRate)}</span>
+        {outOfRange && <div className="text-[10px] text-red-600">超出建议范围</div>}
+      </TableCell>
+      <TableCell className="text-xs text-muted-foreground cursor-pointer hover:bg-primary/5" onClick={() => canEdit && actions.startEdit(item)}>
+        {item.remark || "-"}
+      </TableCell>
+    </TableRow>
+  );
+});
+
 // ================ 主组件 ================
 export const ProjectBudgetPanel = ({
   projectId,
@@ -226,6 +429,9 @@ export const ProjectBudgetPanel = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const confirm = useConfirm();
   const { can } = usePermission();
+  const { notify } = useSystemFeedback();
+  const editingStateRef = useRef<Map<string, boolean>>(new Map());
+  const pendingExternalRefreshRef = useRef(false);
 
   const readOnly =
     projectStatus === ProjectStatus.COMPLETED ||
@@ -268,6 +474,7 @@ export const ProjectBudgetPanel = ({
     undo,
     redo,
     runWithHistory,
+    clearHistory,
     undoEntry,
     redoEntry,
     historyBusy,
@@ -276,9 +483,34 @@ export const ProjectBudgetPanel = ({
     module: "PROJECT_BUDGET",
     enabled: !readOnly,
     onRestored: () => fetchAll(false),
-    onError: (errorTitle, message) => alert(`${errorTitle}\n${message}`),
-    onWarning: (message) => alert(message),
+    onError: (errorTitle, message) => notify(`${errorTitle}\n${message}`, "error"),
+    onWarning: (message) => notify(message, "warning"),
   });
+
+  const applyExternalRefresh = useCallback(() => {
+    // 助手写入后旧的快照撤销栈可能把最新数据覆盖回去，直接清空。
+    clearHistory();
+    void fetchAll(false);
+  }, [clearHistory, fetchAll]);
+
+  const reportEditing = useCallback((id: string, editing: boolean) => {
+    if (editing) editingStateRef.current.set(id, true);
+    else editingStateRef.current.delete(id);
+    if (editingStateRef.current.size === 0 && pendingExternalRefreshRef.current) {
+      pendingExternalRefreshRef.current = false;
+      applyExternalRefresh();
+    }
+  }, [applyExternalRefresh]);
+
+  // 佳佳助手写入预算 / 项目后静默刷新；行内编辑期间延迟到保存或取消后补刷。
+  useEffect(() => subscribeProjectDataChanged(["budget", "project"], projectId, () => {
+    if (editingStateRef.current.size > 0) {
+      pendingExternalRefreshRef.current = true;
+      clearHistory();
+      return;
+    }
+    applyExternalRefresh();
+  }), [applyExternalRefresh, clearHistory, projectId]);
 
   // RATE 分类：当前费率（currentRate）按"分类名 → 费率"映射；用于 KPI 计算
   // RATE 分类下约定只放 1 条档位条目，取第一条的 currentRate
@@ -347,6 +579,7 @@ export const ProjectBudgetPanel = ({
   }
 
   return (
+    <BudgetEditingContext.Provider value={reportEditing}>
     <BudgetHistoryContext.Provider value={runWithHistory}>
     <div className="space-y-4">
       <BudgetSummary
@@ -376,6 +609,7 @@ export const ProjectBudgetPanel = ({
       />
     </div>
     </BudgetHistoryContext.Provider>
+    </BudgetEditingContext.Provider>
   );
 };
 
@@ -535,6 +769,7 @@ const NewCategoryButton = ({
   onCreated: () => void | Promise<void>;
 }) => {
   const runAction = useContext(BudgetHistoryContext);
+  const { notify } = useSystemFeedback();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const [kind, setKind] = useState<BudgetCategoryKind>(BudgetCategoryKind.MANPOWER);
@@ -544,7 +779,7 @@ const NewCategoryButton = ({
 
   const handleSubmit = async () => {
     if (!name.trim()) {
-      alert("分类名称不能为空");
+      notify("分类名称不能为空", "warning");
       return;
     }
     setSubmitting(true);
@@ -566,7 +801,7 @@ const NewCategoryButton = ({
       setSortOrder("0");
       await onCreated();
     } catch (e) {
-      alert(e instanceof Error ? e.message : "新增分类失败");
+      notify(e instanceof Error ? e.message : "新增分类失败", "error");
     } finally {
       setSubmitting(false);
     }
@@ -665,6 +900,7 @@ const CategoryCard = ({
   confirm: (msg: string) => Promise<boolean>;
 }) => {
   const runAction = useContext(BudgetHistoryContext);
+  const { notify } = useSystemFeedback();
   const [editOpen, setEditOpen] = useState(false);
   const subtotal = calcCategorySubtotal(category, (projectAmountWan || 0) * 10000);
 
@@ -676,7 +912,7 @@ const CategoryCard = ({
       ));
       await onChanged();
     } catch (e) {
-      alert(e instanceof Error ? e.message : "删除分类失败");
+      notify(e instanceof Error ? e.message : "删除分类失败", "error");
     }
   };
 
@@ -789,6 +1025,7 @@ const EditCategoryDialog = ({
   onSaved: () => Promise<void>;
 }) => {
   const runAction = useContext(BudgetHistoryContext);
+  const { notify } = useSystemFeedback();
   const [name, setName] = useState(category.name);
   const [kind, setKind] = useState<BudgetCategoryKind>(category.kind as BudgetCategoryKind);
   const [description, setDescription] = useState(category.description);
@@ -797,7 +1034,7 @@ const EditCategoryDialog = ({
 
   const handleSubmit = async () => {
     if (!name.trim()) {
-      alert("分类名称不能为空");
+      notify("分类名称不能为空", "warning");
       return;
     }
     setSubmitting(true);
@@ -812,7 +1049,7 @@ const EditCategoryDialog = ({
       ));
       await onSaved();
     } catch (e) {
-      alert(e instanceof Error ? e.message : "保存失败");
+      notify(e instanceof Error ? e.message : "保存失败", "error");
     } finally {
       setSubmitting(false);
     }
@@ -906,12 +1143,41 @@ const ManpowerTable = ({
   confirm: (msg: string) => Promise<boolean>;
 }) => {
   const runAction = useContext(BudgetHistoryContext);
+  const { notify } = useSystemFeedback();
   const [newRow, setNewRow] = useState<ManpowerDraft | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editRow, setEditRow] = useState<ManpowerDraft | null>(null);
+  useBudgetInlineEditingReporter(Boolean(newRow || editingId));
+  const newRowRef = useRef<ManpowerDraft | null>(null);
+  const editRowRef = useRef<ManpowerDraft | null>(null);
+  const applyNewRow = (next: ManpowerDraft | null) => { newRowRef.current = next; setNewRow(next); };
+  const applyEditRow = (next: ManpowerDraft | null) => { editRowRef.current = next; setEditRow(next); };
+  type ManpowerTextField = "groupName" | "person" | "remark";
+  const updateNewField = (field: ManpowerTextField, value: string) => {
+    const current = newRowRef.current;
+    if (!current) return;
+    setInvalidFields((prev) => prev.filter((name) => name !== field));
+    applyNewRow({ ...current, [field]: value } as ManpowerDraft);
+  };
+  const previewNewField = (field: ManpowerTextField, value: string) => {
+    const current = newRowRef.current;
+    if (!current) return;
+    newRowRef.current = { ...current, [field]: value } as ManpowerDraft;
+  };
+  const updateEditField = (field: ManpowerTextField, value: string) => {
+    const current = editRowRef.current;
+    if (!current) return;
+    setInvalidFields((prev) => prev.filter((name) => name !== field));
+    applyEditRow({ ...current, [field]: value } as ManpowerDraft);
+  };
+  const previewEditField = (field: ManpowerTextField, value: string) => {
+    const current = editRowRef.current;
+    if (!current) return;
+    editRowRef.current = { ...current, [field]: value } as ManpowerDraft;
+  };
   const submittingRef = useRef(false);
   const [invalidFields, setInvalidFields] = useState<string[]>([]);
-  const { menu, openContextMenu, closeContextMenu } = useTableContextMenu();
+  const { menu, openContextMenu, openContextMenuAt, closeContextMenu } = useTableContextMenu();
   const activeEditRowRef = useRef<HTMLTableRowElement>(null);
   const { actionsFor: structureActionsFor } = useBudgetRowStructure({
     category,
@@ -923,74 +1189,76 @@ const ManpowerTable = ({
 
   const startCreate = () => {
     setInvalidFields([]);
-    setNewRow({ ...EMPTY_MP });
+    applyNewRow({ ...EMPTY_MP });
     setEditingId(null);
-    setEditRow(null);
+    applyEditRow(null);
   };
   const cancelCreate = () => {
     setInvalidFields([]);
-    setNewRow(null);
+    applyNewRow(null);
   };
   const startEdit = (it: ProjectBudgetItem) => {
     setInvalidFields([]);
     setEditingId(it.id);
-    setEditRow({
+    applyEditRow({
       groupName: it.groupName,
       person: it.person,
       personMonths: it.personMonths,
       monthlyCostPerPerson: it.monthlyCostPerPerson,
       remark: it.remark,
     });
-    setNewRow(null);
+    applyNewRow(null);
   };
   const cancelEdit = () => {
     setInvalidFields([]);
     setEditingId(null);
-    setEditRow(null);
+    applyEditRow(null);
   };
 
   const submitCreate = async () => {
-    if (!newRow || submittingRef.current) return;
-    const errors = [!newRow.groupName.trim() ? "groupName" : "", !newRow.person.trim() ? "person" : ""].filter(Boolean);
+    const currentNewRow = newRowRef.current;
+    if (!currentNewRow || submittingRef.current) return;
+    const errors = [!currentNewRow.groupName.trim() ? "groupName" : "", !currentNewRow.person.trim() ? "person" : ""].filter(Boolean);
     setInvalidFields(errors);
     if (errors.length > 0) return;
     submittingRef.current = true;
     try {
       const targetIds: string[] = [];
-      await runAction(`新增预算条目「${newRow.person}」`, targetIds, async () => {
+      await runAction(`新增预算条目「${currentNewRow.person}」`, targetIds, async () => {
         const created = await api.post<ProjectBudgetItem>(`/api/projects/${projectId}/budget-items`, {
           categoryId: category.id,
-          ...newRow,
+          ...currentNewRow,
         });
         targetIds.push(created.id);
       });
-      setNewRow(null);
+      applyNewRow(null);
       await onChanged();
     } catch (e) {
-      alert(e instanceof Error ? e.message : "保存失败");
+      notify(e instanceof Error ? e.message : "保存失败", "error");
     } finally {
       submittingRef.current = false;
     }
   };
 
   const submitEdit = async () => {
-    if (!editingId || !editRow || submittingRef.current) return;
-    const errors = [!editRow.groupName.trim() ? "groupName" : "", !editRow.person.trim() ? "person" : ""].filter(Boolean);
+    const currentEditRow = editRowRef.current;
+    if (!editingId || !currentEditRow || submittingRef.current) return;
+    const errors = [!currentEditRow.groupName.trim() ? "groupName" : "", !currentEditRow.person.trim() ? "person" : ""].filter(Boolean);
     setInvalidFields(errors);
     if (errors.length > 0) return;
     submittingRef.current = true;
     try {
-      await runAction(`编辑预算条目「${editRow.person}」`, [editingId], () => (
+      await runAction(`编辑预算条目「${currentEditRow.person}」`, [editingId], () => (
         api.put(`/api/projects/${projectId}/budget-items/${editingId}`, {
           categoryId: category.id,
-          ...editRow,
+          ...currentEditRow,
         })
       ));
       setEditingId(null);
-      setEditRow(null);
+      applyEditRow(null);
       await onChanged();
     } catch (e) {
-      alert(e instanceof Error ? e.message : "保存失败");
+      notify(e instanceof Error ? e.message : "保存失败", "error");
     } finally {
       submittingRef.current = false;
     }
@@ -1008,7 +1276,7 @@ const ManpowerTable = ({
       ));
       await onChanged();
     } catch (e) {
-      alert(e instanceof Error ? e.message : "删除失败");
+      notify(e instanceof Error ? e.message : "删除失败", "error");
     }
   };
 
@@ -1024,6 +1292,12 @@ const ManpowerTable = ({
       ? [{ label: "新增预算条目", icon: <Plus className="size-3.5" />, onSelect: startCreate }]
       : []),
   ];
+
+  const staticActions = useBudgetStaticActions(() => ({
+    startEdit,
+    rowContextMenu: (item, event) => openContextMenu(event, contextActions(item), { title: budgetItemLabel(item), description: category.name }),
+    rowContextMenuAt: (item, trigger) => openContextMenuAt(trigger, contextActions(item), { title: budgetItemLabel(item), description: category.name }),
+  }));
 
   return (
     <>
@@ -1041,12 +1315,14 @@ const ManpowerTable = ({
       </TableHeader>
       <TableBody>
         {newRow && (
-          <TableRow ref={activeEditRowRef} className="bg-muted/30" onKeyDownCapture={(event) => handleBudgetRowKeyDown(event, cancelCreate)} onBlurCapture={(event) => handleBudgetRowBlur(event, submitCreate)}>
+          <TableRow ref={activeEditRowRef} className="bg-muted/30" onKeyDownCapture={(event) => handleBudgetRowKeyDown(event, cancelCreate)} onBlur={(event) => handleBudgetRowBlur(event, submitCreate)}>
             <TableCell className="p-2 text-xs text-muted-foreground">新</TableCell>
             <TableCell className="p-2">
-              <Input
+              <InlineEditableInput
                 value={newRow.groupName}
-                onChange={(e) => { setInvalidFields((prev) => prev.filter((field) => field !== "groupName")); setNewRow({ ...newRow, groupName: e.target.value }); }}
+                onCommit={(value) => updateNewField("groupName", value)}
+                onPreviewChange={(value) => previewNewField("groupName", value)}
+                onCancel={cancelCreate}
                 className={cn("h-7 text-xs", invalidFields.includes("groupName") && "border-destructive ring-1 ring-destructive/30")}
                 autoFocus
                 placeholder="组别"
@@ -1056,9 +1332,11 @@ const ManpowerTable = ({
               )}
             </TableCell>
             <TableCell className="p-2">
-              <Input
+              <InlineEditableInput
                 value={newRow.person}
-                onChange={(e) => { setInvalidFields((prev) => prev.filter((field) => field !== "person")); setNewRow({ ...newRow, person: e.target.value }); }}
+                onCommit={(value) => updateNewField("person", value)}
+                onPreviewChange={(value) => previewNewField("person", value)}
+                onCancel={cancelCreate}
                 className={cn("h-7 text-xs", invalidFields.includes("person") && "border-destructive ring-1 ring-destructive/30")}
                 placeholder="人员"
               />
@@ -1072,7 +1350,7 @@ const ManpowerTable = ({
                 min={0}
                 step={0.1}
                 value={newRow.personMonths}
-                onChange={(e) => setNewRow({ ...newRow, personMonths: Number(e.target.value) || 0 })}
+                onChange={(e) => applyNewRow({ ...newRow, personMonths: Number(e.target.value) || 0 })}
                 className="h-7 text-xs tabular-nums"
               />
             </TableCell>
@@ -1083,7 +1361,7 @@ const ManpowerTable = ({
                 step={1}
                 value={newRow.monthlyCostPerPerson}
                 onChange={(e) =>
-                  setNewRow({ ...newRow, monthlyCostPerPerson: Number(e.target.value) || 0 })
+                  applyNewRow({ ...newRow, monthlyCostPerPerson: Number(e.target.value) || 0 })
                 }
                 className="h-7 text-xs tabular-nums"
               />
@@ -1092,9 +1370,11 @@ const ManpowerTable = ({
               {formatAmount(newRow.personMonths * newRow.monthlyCostPerPerson)}
             </TableCell>
             <TableCell className="p-2">
-              <Input
+              <InlineEditableInput
                 value={newRow.remark}
-                onChange={(e) => setNewRow({ ...newRow, remark: e.target.value })}
+                onCommit={(value) => updateNewField("remark", value)}
+                onPreviewChange={(value) => previewNewField("remark", value)}
+                onCancel={cancelCreate}
                 className="h-7 text-xs"
                 placeholder="可选"
               />
@@ -1103,41 +1383,48 @@ const ManpowerTable = ({
         )}
         {category.items.map((it, idx) => {
           const isEditing = editingId === it.id && editRow;
+          if (!isEditing) {
+            return <ManpowerStaticRow key={it.id} item={it} index={idx} canEdit={canEdit} actions={staticActions} />;
+          }
           const subtotal = it.personMonths * it.monthlyCostPerPerson;
           return (
-            <TableRow key={it.id} ref={isEditing ? activeEditRowRef : undefined} data-table-row-id={it.id} className={isEditing ? "bg-muted/30" : undefined} onContextMenu={(event) => openContextMenu(event, contextActions(it), { title: budgetItemLabel(it), description: category.name })} onKeyDownCapture={isEditing ? (event) => handleBudgetRowKeyDown(event, cancelEdit) : undefined} onBlurCapture={isEditing ? (event) => handleBudgetRowBlur(event, submitEdit) : undefined}>
-              <TableCell className="p-2 text-xs text-muted-foreground">{idx + 1}</TableCell>
-              <TableCell className={isEditing ? "p-2" : "cursor-pointer hover:bg-primary/5"} onClick={() => !isEditing && canEdit && startEdit(it)}>
-                {isEditing ? (
-                  <div>
-                    <Input
-                      value={editRow!.groupName}
-                      onChange={(e) => { setInvalidFields((prev) => prev.filter((field) => field !== "groupName")); setEditRow({ ...editRow!, groupName: e.target.value }); }}
-                      className={cn("h-7 text-xs", invalidFields.includes("groupName") && "border-destructive ring-1 ring-destructive/30")}
-                    />
-                    {invalidFields.includes("groupName") && (
-                      <p className="mt-1 text-[11px] text-destructive">请填写组别</p>
-                    )}
-                  </div>
-                ) : (
-                  it.groupName
-                )}
+            <TableRow key={it.id} ref={activeEditRowRef} data-table-row-id={it.id} className="group bg-muted/30" onContextMenu={(event) => openContextMenu(event, contextActions(it), { title: budgetItemLabel(it), description: category.name })} onKeyDownCapture={(event) => handleBudgetRowKeyDown(event, cancelEdit)} onBlur={(event) => handleBudgetRowBlur(event, submitEdit)}>
+              <TableCell className="p-2 text-xs text-muted-foreground">
+                <div className="flex items-center justify-between gap-1">
+                  <span>{idx + 1}</span>
+                  <TableRowMenuTrigger
+                    label={`打开预算条目「${budgetItemLabel(it)}」操作菜单`}
+                    onOpen={(trigger) => openContextMenuAt(trigger, contextActions(it), { title: budgetItemLabel(it), description: category.name })}
+                  />
+                </div>
               </TableCell>
-              <TableCell className={isEditing ? "p-2 font-medium" : "font-medium cursor-pointer hover:bg-primary/5"} onClick={() => !isEditing && canEdit && startEdit(it)}>
-                {isEditing ? (
-                  <div>
-                    <Input
-                      value={editRow!.person}
-                      onChange={(e) => { setInvalidFields((prev) => prev.filter((field) => field !== "person")); setEditRow({ ...editRow!, person: e.target.value }); }}
-                      className={cn("h-7 text-xs", invalidFields.includes("person") && "border-destructive ring-1 ring-destructive/30")}
-                    />
-                    {invalidFields.includes("person") && (
-                      <p className="mt-1 text-[11px] text-destructive">请填写人员</p>
-                    )}
-                  </div>
-                ) : (
-                  it.person
-                )}
+              <TableCell className="p-2">
+                <div>
+                  <InlineEditableInput
+                    value={editRow!.groupName}
+                    onCommit={(value) => updateEditField("groupName", value)}
+                    onPreviewChange={(value) => previewEditField("groupName", value)}
+                    onCancel={cancelEdit}
+                    className={cn("h-7 text-xs", invalidFields.includes("groupName") && "border-destructive ring-1 ring-destructive/30")}
+                  />
+                  {invalidFields.includes("groupName") && (
+                    <p className="mt-1 text-[11px] text-destructive">请填写组别</p>
+                  )}
+                </div>
+              </TableCell>
+              <TableCell className="p-2 font-medium">
+                <div>
+                  <InlineEditableInput
+                    value={editRow!.person}
+                    onCommit={(value) => updateEditField("person", value)}
+                    onPreviewChange={(value) => previewEditField("person", value)}
+                    onCancel={cancelEdit}
+                    className={cn("h-7 text-xs", invalidFields.includes("person") && "border-destructive ring-1 ring-destructive/30")}
+                  />
+                  {invalidFields.includes("person") && (
+                    <p className="mt-1 text-[11px] text-destructive">请填写人员</p>
+                  )}
+                </div>
               </TableCell>
               <TableCell className={isEditing ? "p-2" : "tabular-nums cursor-pointer hover:bg-primary/5"} onClick={() => !isEditing && canEdit && startEdit(it)}>
                 {isEditing ? (
@@ -1147,7 +1434,7 @@ const ManpowerTable = ({
                     step={0.1}
                     value={editRow!.personMonths}
                     onChange={(e) =>
-                      setEditRow({ ...editRow!, personMonths: Number(e.target.value) || 0 })
+                      applyEditRow({ ...editRow!, personMonths: Number(e.target.value) || 0 })
                     }
                     className="h-7 text-xs tabular-nums"
                   />
@@ -1163,7 +1450,7 @@ const ManpowerTable = ({
                     step={1}
                     value={editRow!.monthlyCostPerPerson}
                     onChange={(e) =>
-                      setEditRow({
+                      applyEditRow({
                         ...editRow!,
                         monthlyCostPerPerson: Number(e.target.value) || 0,
                       })
@@ -1177,16 +1464,14 @@ const ManpowerTable = ({
               <TableCell className="p-2 text-right text-xs font-semibold tabular-nums">
                 {formatAmount(isEditing ? editRow!.personMonths * editRow!.monthlyCostPerPerson : subtotal)}
               </TableCell>
-              <TableCell className={isEditing ? "p-2" : "cursor-pointer hover:bg-primary/5"} onClick={() => !isEditing && canEdit && startEdit(it)}>
-                {isEditing ? (
-                  <Input
-                    value={editRow!.remark}
-                    onChange={(e) => setEditRow({ ...editRow!, remark: e.target.value })}
-                    className="h-7 text-xs"
-                  />
-                ) : (
-                  it.remark
-                )}
+              <TableCell className="p-2">
+                <InlineEditableInput
+                  value={editRow!.remark}
+                  onCommit={(value) => updateEditField("remark", value)}
+                  onPreviewChange={(value) => previewEditField("remark", value)}
+                  onCancel={cancelEdit}
+                  className="h-7 text-xs"
+                />
               </TableCell>
             </TableRow>
           );
@@ -1256,12 +1541,41 @@ const PurchaseTable = ({
   confirm: (msg: string) => Promise<boolean>;
 }) => {
   const runAction = useContext(BudgetHistoryContext);
+  const { notify } = useSystemFeedback();
   const [newRow, setNewRow] = useState<PurchaseDraft | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editRow, setEditRow] = useState<PurchaseDraft | null>(null);
+  useBudgetInlineEditingReporter(Boolean(newRow || editingId));
+  const newRowRef = useRef<PurchaseDraft | null>(null);
+  const editRowRef = useRef<PurchaseDraft | null>(null);
+  const applyNewRow = (next: PurchaseDraft | null) => { newRowRef.current = next; setNewRow(next); };
+  const applyEditRow = (next: PurchaseDraft | null) => { editRowRef.current = next; setEditRow(next); };
+  type PurchaseTextField = "title" | "remark";
+  const updateNewField = (field: PurchaseTextField, value: string) => {
+    const current = newRowRef.current;
+    if (!current) return;
+    if (field === "title") setTitleInvalid(false);
+    applyNewRow({ ...current, [field]: value } as PurchaseDraft);
+  };
+  const previewNewField = (field: PurchaseTextField, value: string) => {
+    const current = newRowRef.current;
+    if (!current) return;
+    newRowRef.current = { ...current, [field]: value } as PurchaseDraft;
+  };
+  const updateEditField = (field: PurchaseTextField, value: string) => {
+    const current = editRowRef.current;
+    if (!current) return;
+    if (field === "title") setTitleInvalid(false);
+    applyEditRow({ ...current, [field]: value } as PurchaseDraft);
+  };
+  const previewEditField = (field: PurchaseTextField, value: string) => {
+    const current = editRowRef.current;
+    if (!current) return;
+    editRowRef.current = { ...current, [field]: value } as PurchaseDraft;
+  };
   const submittingRef = useRef(false);
   const [titleInvalid, setTitleInvalid] = useState(false);
-  const { menu, openContextMenu, closeContextMenu } = useTableContextMenu();
+  const { menu, openContextMenu, openContextMenuAt, closeContextMenu } = useTableContextMenu();
   const activeEditRowRef = useRef<HTMLTableRowElement>(null);
   const { actionsFor: structureActionsFor } = useBudgetRowStructure({
     category,
@@ -1273,76 +1587,78 @@ const PurchaseTable = ({
 
   const startCreate = () => {
     setTitleInvalid(false);
-    setNewRow({ ...EMPTY_PR });
+    applyNewRow({ ...EMPTY_PR });
     setEditingId(null);
-    setEditRow(null);
+    applyEditRow(null);
   };
   const cancelCreate = () => {
     setTitleInvalid(false);
-    setNewRow(null);
+    applyNewRow(null);
   };
   const startEdit = (it: ProjectBudgetItem) => {
     setTitleInvalid(false);
     setEditingId(it.id);
-    setEditRow({
+    applyEditRow({
       title: it.title,
       unitPrice: it.unitPrice,
       sampleQuantity: it.sampleQuantity,
       productionQuantity: it.productionQuantity,
       remark: it.remark,
     });
-    setNewRow(null);
+    applyNewRow(null);
   };
   const cancelEdit = () => {
     setTitleInvalid(false);
     setEditingId(null);
-    setEditRow(null);
+    applyEditRow(null);
   };
 
   const submitCreate = async () => {
-    if (!newRow || submittingRef.current) return;
-    if (!newRow.title.trim()) {
+    const currentNewRow = newRowRef.current;
+    if (!currentNewRow || submittingRef.current) return;
+    if (!currentNewRow.title.trim()) {
       setTitleInvalid(true);
       return;
     }
     submittingRef.current = true;
     try {
       const targetIds: string[] = [];
-      await runAction(`新增预算条目「${newRow.title}」`, targetIds, async () => {
+      await runAction(`新增预算条目「${currentNewRow.title}」`, targetIds, async () => {
         const created = await api.post<ProjectBudgetItem>(`/api/projects/${projectId}/budget-items`, {
           categoryId: category.id,
-          ...newRow,
+          ...currentNewRow,
         });
         targetIds.push(created.id);
       });
-      setNewRow(null);
+      applyNewRow(null);
       await onChanged();
     } catch (e) {
-      alert(e instanceof Error ? e.message : "保存失败");
+      notify(e instanceof Error ? e.message : "保存失败", "error");
     } finally {
       submittingRef.current = false;
     }
   };
 
   const submitEdit = async () => {
-    if (!editingId || !editRow || submittingRef.current) return;
-    if (!editRow.title.trim()) {
+    const currentEditRow = editRowRef.current;
+    if (!editingId || !currentEditRow || submittingRef.current) return;
+    if (!currentEditRow.title.trim()) {
       setTitleInvalid(true);
       return;
     }
     submittingRef.current = true;
     try {
-      await runAction(`编辑预算条目「${editRow.title}」`, [editingId], () => (
+      await runAction(`编辑预算条目「${currentEditRow.title}」`, [editingId], () => (
         api.put(`/api/projects/${projectId}/budget-items/${editingId}`, {
           categoryId: category.id,
-          ...editRow,
+          ...currentEditRow,
         })
       ));
       setEditingId(null);
-      setEditRow(null);
+      applyEditRow(null);
       await onChanged();
     } catch (e) {
-      alert(e instanceof Error ? e.message : "保存失败");
+      notify(e instanceof Error ? e.message : "保存失败", "error");
     } finally {
       submittingRef.current = false;
     }
@@ -1360,7 +1676,7 @@ const PurchaseTable = ({
       ));
       await onChanged();
     } catch (e) {
-      alert(e instanceof Error ? e.message : "删除失败");
+      notify(e instanceof Error ? e.message : "删除失败", "error");
     }
   };
 
@@ -1376,6 +1692,12 @@ const PurchaseTable = ({
       ? [{ label: "新增预算条目", icon: <Plus className="size-3.5" />, onSelect: startCreate }]
       : []),
   ];
+
+  const staticActions = useBudgetStaticActions(() => ({
+    startEdit,
+    rowContextMenu: (item, event) => openContextMenu(event, contextActions(item), { title: budgetItemLabel(item), description: category.name }),
+    rowContextMenuAt: (item, trigger) => openContextMenuAt(trigger, contextActions(item), { title: budgetItemLabel(item), description: category.name }),
+  }));
 
   return (
     <>
@@ -1395,12 +1717,14 @@ const PurchaseTable = ({
       </TableHeader>
       <TableBody>
         {newRow && (
-          <TableRow ref={activeEditRowRef} className="bg-muted/30" onKeyDownCapture={(event) => handleBudgetRowKeyDown(event, cancelCreate)} onBlurCapture={(event) => handleBudgetRowBlur(event, submitCreate)}>
+          <TableRow ref={activeEditRowRef} className="bg-muted/30" onKeyDownCapture={(event) => handleBudgetRowKeyDown(event, cancelCreate)} onBlur={(event) => handleBudgetRowBlur(event, submitCreate)}>
             <TableCell className="p-2 text-xs text-muted-foreground">新</TableCell>
             <TableCell className="p-2">
-              <Input
+              <InlineEditableInput
                 value={newRow.title}
-                onChange={(e) => { setTitleInvalid(false); setNewRow({ ...newRow, title: e.target.value }); }}
+                onCommit={(value) => updateNewField("title", value)}
+                onPreviewChange={(value) => previewNewField("title", value)}
+                onCancel={cancelCreate}
                 className={cn("h-7 text-xs", titleInvalid && "border-destructive ring-1 ring-destructive/30")}
                 autoFocus
               />
@@ -1414,7 +1738,7 @@ const PurchaseTable = ({
                 min={0}
                 step={1}
                 value={newRow.unitPrice}
-                onChange={(e) => setNewRow({ ...newRow, unitPrice: Number(e.target.value) || 0 })}
+                onChange={(e) => applyNewRow({ ...newRow, unitPrice: Number(e.target.value) || 0 })}
                 className="h-7 text-xs tabular-nums"
               />
             </TableCell>
@@ -1424,7 +1748,7 @@ const PurchaseTable = ({
                 min={0}
                 step={1}
                 value={newRow.sampleQuantity}
-                onChange={(e) => setNewRow({ ...newRow, sampleQuantity: Number(e.target.value) || 0 })}
+                onChange={(e) => applyNewRow({ ...newRow, sampleQuantity: Number(e.target.value) || 0 })}
                 className="h-7 text-xs tabular-nums"
               />
             </TableCell>
@@ -1437,7 +1761,7 @@ const PurchaseTable = ({
                 min={0}
                 step={1}
                 value={newRow.productionQuantity}
-                onChange={(e) => setNewRow({ ...newRow, productionQuantity: Number(e.target.value) || 0 })}
+                onChange={(e) => applyNewRow({ ...newRow, productionQuantity: Number(e.target.value) || 0 })}
                 className="h-7 text-xs tabular-nums"
               />
             </TableCell>
@@ -1448,9 +1772,11 @@ const PurchaseTable = ({
               {formatAmount(newRow.unitPrice * (newRow.sampleQuantity + newRow.productionQuantity))}
             </TableCell>
             <TableCell className="p-2">
-              <Input
+              <InlineEditableInput
                 value={newRow.remark}
-                onChange={(e) => setNewRow({ ...newRow, remark: e.target.value })}
+                onCommit={(value) => updateNewField("remark", value)}
+                onPreviewChange={(value) => previewNewField("remark", value)}
+                onCancel={cancelCreate}
                 className="h-7 text-xs"
                 placeholder="可选"
               />
@@ -1459,27 +1785,36 @@ const PurchaseTable = ({
         )}
         {category.items.map((it, idx) => {
           const isEditing = editingId === it.id && editRow;
+          if (!isEditing) {
+            return <PurchaseStaticRow key={it.id} item={it} index={idx} canEdit={canEdit} actions={staticActions} />;
+          }
           const sample = it.unitPrice * it.sampleQuantity;
           const production = it.unitPrice * it.productionQuantity;
           const total = sample + production;
           return (
-            <TableRow key={it.id} ref={isEditing ? activeEditRowRef : undefined} data-table-row-id={it.id} className={isEditing ? "bg-muted/30" : undefined} onContextMenu={(event) => openContextMenu(event, contextActions(it), { title: budgetItemLabel(it), description: category.name })} onKeyDownCapture={isEditing ? (event) => handleBudgetRowKeyDown(event, cancelEdit) : undefined} onBlurCapture={isEditing ? (event) => handleBudgetRowBlur(event, submitEdit) : undefined}>
-              <TableCell className="p-2 text-xs text-muted-foreground">{idx + 1}</TableCell>
-              <TableCell className={isEditing ? "p-2" : "font-medium cursor-pointer hover:bg-primary/5"} onClick={() => !isEditing && canEdit && startEdit(it)}>
-                {isEditing ? (
-                  <div>
-                    <Input
-                      value={editRow!.title}
-                      onChange={(e) => { setTitleInvalid(false); setEditRow({ ...editRow!, title: e.target.value }); }}
-                      className={cn("h-7 text-xs", titleInvalid && "border-destructive ring-1 ring-destructive/30")}
-                    />
-                    {titleInvalid && (
-                      <p className="mt-1 text-[11px] text-destructive">请填写项目或物料名称</p>
-                    )}
-                  </div>
-                ) : (
-                  it.title
-                )}
+            <TableRow key={it.id} ref={activeEditRowRef} data-table-row-id={it.id} className="group bg-muted/30" onContextMenu={(event) => openContextMenu(event, contextActions(it), { title: budgetItemLabel(it), description: category.name })} onKeyDownCapture={(event) => handleBudgetRowKeyDown(event, cancelEdit)} onBlur={(event) => handleBudgetRowBlur(event, submitEdit)}>
+              <TableCell className="p-2 text-xs text-muted-foreground">
+                <div className="flex items-center justify-between gap-1">
+                  <span>{idx + 1}</span>
+                  <TableRowMenuTrigger
+                    label={`打开预算条目「${budgetItemLabel(it)}」操作菜单`}
+                    onOpen={(trigger) => openContextMenuAt(trigger, contextActions(it), { title: budgetItemLabel(it), description: category.name })}
+                  />
+                </div>
+              </TableCell>
+              <TableCell className="p-2 font-medium">
+                <div>
+                  <InlineEditableInput
+                    value={editRow!.title}
+                    onCommit={(value) => updateEditField("title", value)}
+                    onPreviewChange={(value) => previewEditField("title", value)}
+                    onCancel={cancelEdit}
+                    className={cn("h-7 text-xs", titleInvalid && "border-destructive ring-1 ring-destructive/30")}
+                  />
+                  {titleInvalid && (
+                    <p className="mt-1 text-[11px] text-destructive">请填写项目或物料名称</p>
+                  )}
+                </div>
               </TableCell>
               <TableCell className={isEditing ? "p-2" : "tabular-nums cursor-pointer hover:bg-primary/5"} onClick={() => !isEditing && canEdit && startEdit(it)}>
                 {isEditing ? (
@@ -1488,7 +1823,7 @@ const PurchaseTable = ({
                     min={0}
                     step={1}
                     value={editRow!.unitPrice}
-                    onChange={(e) => setEditRow({ ...editRow!, unitPrice: Number(e.target.value) || 0 })}
+                    onChange={(e) => applyEditRow({ ...editRow!, unitPrice: Number(e.target.value) || 0 })}
                     className="h-7 text-xs tabular-nums"
                   />
                 ) : (
@@ -1503,7 +1838,7 @@ const PurchaseTable = ({
                     step={1}
                     value={editRow!.sampleQuantity}
                     onChange={(e) =>
-                      setEditRow({ ...editRow!, sampleQuantity: Number(e.target.value) || 0 })
+                      applyEditRow({ ...editRow!, sampleQuantity: Number(e.target.value) || 0 })
                     }
                     className="h-7 text-xs tabular-nums"
                   />
@@ -1522,7 +1857,7 @@ const PurchaseTable = ({
                     step={1}
                     value={editRow!.productionQuantity}
                     onChange={(e) =>
-                      setEditRow({
+                      applyEditRow({
                         ...editRow!,
                         productionQuantity: Number(e.target.value) || 0,
                       })
@@ -1545,16 +1880,14 @@ const PurchaseTable = ({
                     : total,
                 )}
               </TableCell>
-              <TableCell className={isEditing ? "p-2" : "cursor-pointer hover:bg-primary/5"} onClick={() => !isEditing && canEdit && startEdit(it)}>
-                {isEditing ? (
-                  <Input
-                    value={editRow!.remark}
-                    onChange={(e) => setEditRow({ ...editRow!, remark: e.target.value })}
-                    className="h-7 text-xs"
-                  />
-                ) : (
-                  it.remark
-                )}
+              <TableCell className="p-2">
+                <InlineEditableInput
+                  value={editRow!.remark}
+                  onCommit={(value) => updateEditField("remark", value)}
+                  onPreviewChange={(value) => previewEditField("remark", value)}
+                  onCancel={cancelEdit}
+                  className="h-7 text-xs"
+                />
               </TableCell>
             </TableRow>
           );
@@ -1623,12 +1956,41 @@ const OtherTable = ({
   confirm: (msg: string) => Promise<boolean>;
 }) => {
   const runAction = useContext(BudgetHistoryContext);
+  const { notify } = useSystemFeedback();
   const [newRow, setNewRow] = useState<OtherDraft | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editRow, setEditRow] = useState<OtherDraft | null>(null);
+  useBudgetInlineEditingReporter(Boolean(newRow || editingId));
+  const newRowRef = useRef<OtherDraft | null>(null);
+  const editRowRef = useRef<OtherDraft | null>(null);
+  const applyNewRow = (next: OtherDraft | null) => { newRowRef.current = next; setNewRow(next); };
+  const applyEditRow = (next: OtherDraft | null) => { editRowRef.current = next; setEditRow(next); };
+  type OtherTextField = "title" | "remark";
+  const updateNewField = (field: OtherTextField, value: string) => {
+    const current = newRowRef.current;
+    if (!current) return;
+    if (field === "title") setTitleInvalid(false);
+    applyNewRow({ ...current, [field]: value } as OtherDraft);
+  };
+  const previewNewField = (field: OtherTextField, value: string) => {
+    const current = newRowRef.current;
+    if (!current) return;
+    newRowRef.current = { ...current, [field]: value } as OtherDraft;
+  };
+  const updateEditField = (field: OtherTextField, value: string) => {
+    const current = editRowRef.current;
+    if (!current) return;
+    if (field === "title") setTitleInvalid(false);
+    applyEditRow({ ...current, [field]: value } as OtherDraft);
+  };
+  const previewEditField = (field: OtherTextField, value: string) => {
+    const current = editRowRef.current;
+    if (!current) return;
+    editRowRef.current = { ...current, [field]: value } as OtherDraft;
+  };
   const submittingRef = useRef(false);
   const [titleInvalid, setTitleInvalid] = useState(false);
-  const { menu, openContextMenu, closeContextMenu } = useTableContextMenu();
+  const { menu, openContextMenu, openContextMenuAt, closeContextMenu } = useTableContextMenu();
   const activeEditRowRef = useRef<HTMLTableRowElement>(null);
   const { actionsFor: structureActionsFor } = useBudgetRowStructure({
     category,
@@ -1640,70 +2002,72 @@ const OtherTable = ({
 
   const startCreate = () => {
     setTitleInvalid(false);
-    setNewRow({ ...EMPTY_OT });
+    applyNewRow({ ...EMPTY_OT });
     setEditingId(null);
-    setEditRow(null);
+    applyEditRow(null);
   };
   const cancelCreate = () => {
     setTitleInvalid(false);
-    setNewRow(null);
+    applyNewRow(null);
   };
   const startEdit = (it: ProjectBudgetItem) => {
     setTitleInvalid(false);
     setEditingId(it.id);
-    setEditRow({ title: it.title, amount: it.amount, remark: it.remark });
-    setNewRow(null);
+    applyEditRow({ title: it.title, amount: it.amount, remark: it.remark });
+    applyNewRow(null);
   };
   const cancelEdit = () => {
     setTitleInvalid(false);
     setEditingId(null);
-    setEditRow(null);
+    applyEditRow(null);
   };
 
   const submitCreate = async () => {
-    if (!newRow || submittingRef.current) return;
-    if (!newRow.title.trim()) {
+    const currentNewRow = newRowRef.current;
+    if (!currentNewRow || submittingRef.current) return;
+    if (!currentNewRow.title.trim()) {
       setTitleInvalid(true);
       return;
     }
     submittingRef.current = true;
     try {
       const targetIds: string[] = [];
-      await runAction(`新增预算条目「${newRow.title}」`, targetIds, async () => {
+      await runAction(`新增预算条目「${currentNewRow.title}」`, targetIds, async () => {
         const created = await api.post<ProjectBudgetItem>(`/api/projects/${projectId}/budget-items`, {
           categoryId: category.id,
-          ...newRow,
+          ...currentNewRow,
         });
         targetIds.push(created.id);
       });
-      setNewRow(null);
+      applyNewRow(null);
       await onChanged();
     } catch (e) {
-      alert(e instanceof Error ? e.message : "保存失败");
+      notify(e instanceof Error ? e.message : "保存失败", "error");
     } finally {
       submittingRef.current = false;
     }
   };
 
   const submitEdit = async () => {
-    if (!editingId || !editRow || submittingRef.current) return;
-    if (!editRow.title.trim()) {
+    const currentEditRow = editRowRef.current;
+    if (!editingId || !currentEditRow || submittingRef.current) return;
+    if (!currentEditRow.title.trim()) {
       setTitleInvalid(true);
       return;
     }
     submittingRef.current = true;
     try {
-      await runAction(`编辑预算条目「${editRow.title}」`, [editingId], () => (
+      await runAction(`编辑预算条目「${currentEditRow.title}」`, [editingId], () => (
         api.put(`/api/projects/${projectId}/budget-items/${editingId}`, {
           categoryId: category.id,
-          ...editRow,
+          ...currentEditRow,
         })
       ));
       setEditingId(null);
-      setEditRow(null);
+      applyEditRow(null);
       await onChanged();
     } catch (e) {
-      alert(e instanceof Error ? e.message : "保存失败");
+      notify(e instanceof Error ? e.message : "保存失败", "error");
     } finally {
       submittingRef.current = false;
     }
@@ -1721,7 +2085,7 @@ const OtherTable = ({
       ));
       await onChanged();
     } catch (e) {
-      alert(e instanceof Error ? e.message : "删除失败");
+      notify(e instanceof Error ? e.message : "删除失败", "error");
     }
   };
 
@@ -1738,6 +2102,12 @@ const OtherTable = ({
       : []),
   ];
 
+  const staticActions = useBudgetStaticActions(() => ({
+    startEdit,
+    rowContextMenu: (item, event) => openContextMenu(event, contextActions(item), { title: budgetItemLabel(item), description: category.name }),
+    rowContextMenuAt: (item, trigger) => openContextMenuAt(trigger, contextActions(item), { title: budgetItemLabel(item), description: category.name }),
+  }));
+
   return (
     <>
     <Table onContextMenu={(event) => openContextMenu(event, contextActions())}>
@@ -1751,12 +2121,14 @@ const OtherTable = ({
       </TableHeader>
       <TableBody>
         {newRow && (
-          <TableRow ref={activeEditRowRef} className="bg-muted/30" onKeyDownCapture={(event) => handleBudgetRowKeyDown(event, cancelCreate)} onBlurCapture={(event) => handleBudgetRowBlur(event, submitCreate)}>
+          <TableRow ref={activeEditRowRef} className="bg-muted/30" onKeyDownCapture={(event) => handleBudgetRowKeyDown(event, cancelCreate)} onBlur={(event) => handleBudgetRowBlur(event, submitCreate)}>
             <TableCell className="p-2 text-xs text-muted-foreground">新</TableCell>
             <TableCell className="p-2">
-              <Input
+              <InlineEditableInput
                 value={newRow.title}
-                onChange={(e) => { setTitleInvalid(false); setNewRow({ ...newRow, title: e.target.value }); }}
+                onCommit={(value) => updateNewField("title", value)}
+                onPreviewChange={(value) => previewNewField("title", value)}
+                onCancel={cancelCreate}
                 className={cn("h-7 text-xs", titleInvalid && "border-destructive ring-1 ring-destructive/30")}
                 autoFocus
                 placeholder="差旅事项"
@@ -1771,14 +2143,16 @@ const OtherTable = ({
                 min={0}
                 step={1}
                 value={newRow.amount}
-                onChange={(e) => setNewRow({ ...newRow, amount: Number(e.target.value) || 0 })}
+                onChange={(e) => applyNewRow({ ...newRow, amount: Number(e.target.value) || 0 })}
                 className="h-7 text-xs tabular-nums text-right"
               />
             </TableCell>
             <TableCell className="p-2">
-              <Input
+              <InlineEditableInput
                 value={newRow.remark}
-                onChange={(e) => setNewRow({ ...newRow, remark: e.target.value })}
+                onCommit={(value) => updateNewField("remark", value)}
+                onPreviewChange={(value) => previewNewField("remark", value)}
+                onCancel={cancelCreate}
                 className="h-7 text-xs"
                 placeholder="可选"
               />
@@ -1787,24 +2161,33 @@ const OtherTable = ({
         )}
         {category.items.map((it, idx) => {
           const isEditing = editingId === it.id && editRow;
+          if (!isEditing) {
+            return <OtherStaticRow key={it.id} item={it} index={idx} canEdit={canEdit} actions={staticActions} />;
+          }
           return (
-            <TableRow key={it.id} ref={isEditing ? activeEditRowRef : undefined} data-table-row-id={it.id} className={isEditing ? "bg-muted/30" : undefined} onContextMenu={(event) => openContextMenu(event, contextActions(it), { title: budgetItemLabel(it), description: category.name })} onKeyDownCapture={isEditing ? (event) => handleBudgetRowKeyDown(event, cancelEdit) : undefined} onBlurCapture={isEditing ? (event) => handleBudgetRowBlur(event, submitEdit) : undefined}>
-              <TableCell className="p-2 text-xs text-muted-foreground">{idx + 1}</TableCell>
-              <TableCell className={isEditing ? "p-2" : "font-medium cursor-pointer hover:bg-primary/5"} onClick={() => !isEditing && canEdit && startEdit(it)}>
-                {isEditing ? (
-                  <div>
-                    <Input
-                      value={editRow!.title}
-                      onChange={(e) => { setTitleInvalid(false); setEditRow({ ...editRow!, title: e.target.value }); }}
-                      className={cn("h-7 text-xs", titleInvalid && "border-destructive ring-1 ring-destructive/30")}
-                    />
-                    {titleInvalid && (
-                      <p className="mt-1 text-[11px] text-destructive">请填写差旅事项</p>
-                    )}
-                  </div>
-                ) : (
-                  it.title
-                )}
+            <TableRow key={it.id} ref={activeEditRowRef} data-table-row-id={it.id} className="group bg-muted/30" onContextMenu={(event) => openContextMenu(event, contextActions(it), { title: budgetItemLabel(it), description: category.name })} onKeyDownCapture={(event) => handleBudgetRowKeyDown(event, cancelEdit)} onBlur={(event) => handleBudgetRowBlur(event, submitEdit)}>
+              <TableCell className="p-2 text-xs text-muted-foreground">
+                <div className="flex items-center justify-between gap-1">
+                  <span>{idx + 1}</span>
+                  <TableRowMenuTrigger
+                    label={`打开预算条目「${budgetItemLabel(it)}」操作菜单`}
+                    onOpen={(trigger) => openContextMenuAt(trigger, contextActions(it), { title: budgetItemLabel(it), description: category.name })}
+                  />
+                </div>
+              </TableCell>
+              <TableCell className="p-2 font-medium">
+                <div>
+                  <InlineEditableInput
+                    value={editRow!.title}
+                    onCommit={(value) => updateEditField("title", value)}
+                    onPreviewChange={(value) => previewEditField("title", value)}
+                    onCancel={cancelEdit}
+                    className={cn("h-7 text-xs", titleInvalid && "border-destructive ring-1 ring-destructive/30")}
+                  />
+                  {titleInvalid && (
+                    <p className="mt-1 text-[11px] text-destructive">请填写差旅事项</p>
+                  )}
+                </div>
               </TableCell>
               <TableCell className="p-2 text-right text-xs font-semibold tabular-nums cursor-pointer hover:bg-primary/5" onClick={() => !isEditing && canEdit && startEdit(it)}>
                 {isEditing ? (
@@ -1813,23 +2196,21 @@ const OtherTable = ({
                     min={0}
                     step={1}
                     value={editRow!.amount}
-                    onChange={(e) => setEditRow({ ...editRow!, amount: Number(e.target.value) || 0 })}
+                    onChange={(e) => applyEditRow({ ...editRow!, amount: Number(e.target.value) || 0 })}
                     className="h-7 text-xs tabular-nums text-right"
                   />
                 ) : (
                   formatAmount(it.amount)
                 )}
               </TableCell>
-              <TableCell className={isEditing ? "p-2" : "cursor-pointer hover:bg-primary/5"} onClick={() => !isEditing && canEdit && startEdit(it)}>
-                {isEditing ? (
-                  <Input
-                    value={editRow!.remark}
-                    onChange={(e) => setEditRow({ ...editRow!, remark: e.target.value })}
-                    className="h-7 text-xs"
-                  />
-                ) : (
-                  it.remark
-                )}
+              <TableCell className="p-2">
+                <InlineEditableInput
+                  value={editRow!.remark}
+                  onCommit={(value) => updateEditField("remark", value)}
+                  onPreviewChange={(value) => previewEditField("remark", value)}
+                  onCancel={cancelEdit}
+                  className="h-7 text-xs"
+                />
               </TableCell>
             </TableRow>
           );
@@ -1891,11 +2272,27 @@ const RateTable = ({
   confirm: (msg: string) => Promise<boolean>;
 }) => {
   const runAction = useContext(BudgetHistoryContext);
+  const { notify } = useSystemFeedback();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editRow, setEditRow] = useState<RateDraft | null>(null);
+  useBudgetInlineEditingReporter(Boolean(editingId));
+  const editRowRef = useRef<RateDraft | null>(null);
+  const applyEditRow = (next: RateDraft | null) => { editRowRef.current = next; setEditRow(next); };
+  type RateTextField = "title" | "remark";
+  const updateEditField = (field: RateTextField, value: string) => {
+    const current = editRowRef.current;
+    if (!current) return;
+    if (field === "title") setInvalidFields((prev) => prev.filter((name) => name !== "title"));
+    applyEditRow({ ...current, [field]: value } as RateDraft);
+  };
+  const previewEditField = (field: RateTextField, value: string) => {
+    const current = editRowRef.current;
+    if (!current) return;
+    editRowRef.current = { ...current, [field]: value } as RateDraft;
+  };
   const submittingRef = useRef(false);
   const [invalidFields, setInvalidFields] = useState<string[]>([]);
-  const { menu, openContextMenu, closeContextMenu } = useTableContextMenu();
+  const { menu, openContextMenu, openContextMenuAt, closeContextMenu } = useTableContextMenu();
   const activeEditRowRef = useRef<HTMLTableRowElement>(null);
   const { actionsFor: structureActionsFor } = useBudgetRowStructure({
     category,
@@ -1908,7 +2305,7 @@ const RateTable = ({
   const startEdit = (it: ProjectBudgetItem) => {
     setInvalidFields([]);
     setEditingId(it.id);
-    setEditRow({
+    applyEditRow({
       title: it.title,
       minRate: it.minRate,
       maxRate: it.maxRate,
@@ -1919,32 +2316,33 @@ const RateTable = ({
   const cancelEdit = () => {
     setInvalidFields([]);
     setEditingId(null);
-    setEditRow(null);
+    applyEditRow(null);
   };
 
   const submitEdit = async () => {
-    if (!editingId || !editRow || submittingRef.current) return;
-    if (!editRow.title.trim()) {
+    const currentEditRow = editRowRef.current;
+    if (!editingId || !currentEditRow || submittingRef.current) return;
+    if (!currentEditRow.title.trim()) {
       setInvalidFields(["title"]);
       return;
     }
-    if (editRow.minRate > editRow.maxRate) {
+    if (currentEditRow.minRate > currentEditRow.maxRate) {
       setInvalidFields(["minRate", "maxRate"]);
       return;
     }
     submittingRef.current = true;
     try {
-      await runAction(`编辑费率「${editRow.title}」`, [editingId], () => (
+      await runAction(`编辑费率「${currentEditRow.title}」`, [editingId], () => (
         api.put(`/api/projects/${projectId}/budget-items/${editingId}`, {
           categoryId: category.id,
-          ...editRow,
+          ...currentEditRow,
         })
       ));
       setEditingId(null);
-      setEditRow(null);
+      applyEditRow(null);
       await onChanged();
     } catch (e) {
-      alert(e instanceof Error ? e.message : "保存失败");
+      notify(e instanceof Error ? e.message : "保存失败", "error");
     } finally {
       submittingRef.current = false;
     }
@@ -1960,7 +2358,7 @@ const RateTable = ({
       ));
       await onChanged();
     } catch (e) {
-      alert(e instanceof Error ? e.message : "删除失败");
+      notify(e instanceof Error ? e.message : "删除失败", "error");
     }
   };
 
@@ -1971,6 +2369,12 @@ const RateTable = ({
         ...(canDelete ? [{ label: "删除费率", icon: <Trash2 className="size-3.5" />, destructive: true, separatorBefore: true, onSelect: () => handleDelete(it) }] : []),
       ]
     : [];
+
+  const staticActions = useBudgetStaticActions(() => ({
+    startEdit,
+    rowContextMenu: (item, event) => openContextMenu(event, contextActions(item), { title: budgetItemLabel(item), description: category.name }),
+    rowContextMenuAt: (item, trigger) => openContextMenuAt(trigger, contextActions(item), { title: budgetItemLabel(item), description: category.name }),
+  }));
 
   return (
     <>
@@ -1988,25 +2392,34 @@ const RateTable = ({
       <TableBody>
         {category.items.map((it, idx) => {
           const isEditing = editingId === it.id && editRow;
+          if (!isEditing) {
+            return <RateStaticRow key={it.id} item={it} index={idx} canEdit={canEdit} actions={staticActions} />;
+          }
           const outOfRange = it.currentRate < it.minRate || it.currentRate > it.maxRate;
           return (
-            <TableRow key={it.id} ref={isEditing ? activeEditRowRef : undefined} data-table-row-id={it.id} className={isEditing ? "bg-muted/30" : undefined} onContextMenu={(event) => openContextMenu(event, contextActions(it), { title: budgetItemLabel(it), description: category.name })} onKeyDownCapture={isEditing ? (event) => handleBudgetRowKeyDown(event, cancelEdit) : undefined} onBlurCapture={isEditing ? (event) => handleBudgetRowBlur(event, submitEdit) : undefined}>
-              <TableCell className="p-2 text-xs text-muted-foreground">{idx + 1}</TableCell>
-              <TableCell className={isEditing ? "p-2" : "font-medium cursor-pointer hover:bg-primary/5"} onClick={() => !isEditing && canEdit && startEdit(it)}>
-                {isEditing ? (
-                  <div>
-                    <Input
-                      value={editRow!.title}
-                      onChange={(e) => { setInvalidFields((prev) => prev.filter((field) => field !== "title")); setEditRow({ ...editRow!, title: e.target.value }); }}
-                      className={cn("h-7 text-xs", invalidFields.includes("title") && "border-destructive ring-1 ring-destructive/30")}
-                    />
-                    {invalidFields.includes("title") && (
-                      <p className="mt-1 text-[11px] text-destructive">请填写费率名称</p>
-                    )}
-                  </div>
-                ) : (
-                  it.title
-                )}
+            <TableRow key={it.id} ref={activeEditRowRef} data-table-row-id={it.id} className="group bg-muted/30" onContextMenu={(event) => openContextMenu(event, contextActions(it), { title: budgetItemLabel(it), description: category.name })} onKeyDownCapture={(event) => handleBudgetRowKeyDown(event, cancelEdit)} onBlur={(event) => handleBudgetRowBlur(event, submitEdit)}>
+              <TableCell className="p-2 text-xs text-muted-foreground">
+                <div className="flex items-center justify-between gap-1">
+                  <span>{idx + 1}</span>
+                  <TableRowMenuTrigger
+                    label={`打开预算条目「${budgetItemLabel(it)}」操作菜单`}
+                    onOpen={(trigger) => openContextMenuAt(trigger, contextActions(it), { title: budgetItemLabel(it), description: category.name })}
+                  />
+                </div>
+              </TableCell>
+              <TableCell className="p-2 font-medium">
+                <div>
+                  <InlineEditableInput
+                    value={editRow!.title}
+                    onCommit={(value) => updateEditField("title", value)}
+                    onPreviewChange={(value) => previewEditField("title", value)}
+                    onCancel={cancelEdit}
+                    className={cn("h-7 text-xs", invalidFields.includes("title") && "border-destructive ring-1 ring-destructive/30")}
+                  />
+                  {invalidFields.includes("title") && (
+                    <p className="mt-1 text-[11px] text-destructive">请填写费率名称</p>
+                  )}
+                </div>
               </TableCell>
               <TableCell className={isEditing ? "p-2" : "text-right text-xs tabular-nums cursor-pointer hover:bg-primary/5"} onClick={() => !isEditing && canEdit && startEdit(it)}>
                 {isEditing ? (
@@ -2016,7 +2429,7 @@ const RateTable = ({
                       min={0}
                       step={0.01}
                       value={editRow!.minRate}
-                      onChange={(e) => { setInvalidFields((prev) => prev.filter((field) => field !== "minRate" && field !== "maxRate")); setEditRow({ ...editRow!, minRate: Number(e.target.value) || 0 }); }}
+                      onChange={(e) => { setInvalidFields((prev) => prev.filter((field) => field !== "minRate" && field !== "maxRate")); applyEditRow({ ...editRow!, minRate: Number(e.target.value) || 0 }); }}
                       className={cn("h-7 text-xs tabular-nums text-right", invalidFields.includes("minRate") && "border-destructive ring-1 ring-destructive/30")}
                     />
                     {invalidFields.includes("minRate") && (
@@ -2035,7 +2448,7 @@ const RateTable = ({
                       min={0}
                       step={0.01}
                       value={editRow!.maxRate}
-                      onChange={(e) => { setInvalidFields((prev) => prev.filter((field) => field !== "minRate" && field !== "maxRate")); setEditRow({ ...editRow!, maxRate: Number(e.target.value) || 0 }); }}
+                      onChange={(e) => { setInvalidFields((prev) => prev.filter((field) => field !== "minRate" && field !== "maxRate")); applyEditRow({ ...editRow!, maxRate: Number(e.target.value) || 0 }); }}
                       className={cn("h-7 text-xs tabular-nums text-right", invalidFields.includes("maxRate") && "border-destructive ring-1 ring-destructive/30")}
                     />
                   </div>
@@ -2050,7 +2463,7 @@ const RateTable = ({
                     min={0}
                     step={0.01}
                     value={editRow!.currentRate}
-                    onChange={(e) => setEditRow({ ...editRow!, currentRate: Number(e.target.value) || 0 })}
+                    onChange={(e) => applyEditRow({ ...editRow!, currentRate: Number(e.target.value) || 0 })}
                     className={`h-7 text-xs tabular-nums text-right ${
                       editRow!.currentRate < editRow!.minRate || editRow!.currentRate > editRow!.maxRate
                         ? "border-red-400 focus-visible:ring-red-300"
@@ -2064,16 +2477,14 @@ const RateTable = ({
                   <div className="text-[10px] text-red-600">超出建议范围</div>
                 )}
               </TableCell>
-              <TableCell className={isEditing ? "p-2" : "text-xs text-muted-foreground cursor-pointer hover:bg-primary/5"} onClick={() => !isEditing && canEdit && startEdit(it)}>
-                {isEditing ? (
-                  <Input
-                    value={editRow!.remark}
-                    onChange={(e) => setEditRow({ ...editRow!, remark: e.target.value })}
-                    className="h-7 text-xs"
-                  />
-                ) : (
-                  it.remark || "-"
-                )}
+              <TableCell className="p-2">
+                <InlineEditableInput
+                  value={editRow!.remark}
+                  onCommit={(value) => updateEditField("remark", value)}
+                  onPreviewChange={(value) => previewEditField("remark", value)}
+                  onCancel={cancelEdit}
+                  className="h-7 text-xs"
+                />
               </TableCell>
             </TableRow>
           );

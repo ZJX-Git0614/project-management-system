@@ -2,6 +2,7 @@
 
 import { X } from "lucide-react";
 import { ReactNode, useEffect, useState } from "react";
+import { isImeComposing } from "@/lib/keyboard-ime";
 
 type ModalDialogSize = "sm" | "md" | "lg" | "xl";
 
@@ -37,6 +38,7 @@ export function ModalDialog({ open, title, children, footer, onClose, size = "md
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") onClose();
     };
     window.addEventListener("keydown", handleKeyDown);

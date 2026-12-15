@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState, useMemo, useEffect, useCallback } from "react";
 import { Plus, Search, Upload } from "lucide-react";
 import { useConfirm } from "@/components/confirm-provider";
+import { useSystemFeedback } from "@/components/system-feedback-provider";
 import { CreateProjectDialog } from "@/components/create-project-dialog";
 import { ProjectStatus } from "@/domain/enums";
 import { PROJECT_STATUS_LABEL } from "@/lib/constants";
@@ -58,6 +59,7 @@ interface RoleConfigItem {
 export default function ProjectsPage() {
   const { can, canAny } = usePermission();
   const confirm = useConfirm();
+  const { notify } = useSystemFeedback();
   const { setCurrentProject } = useCurrentProject();
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
   const [roleConfigs, setRoleConfigs] = useState<RoleConfigItem[]>([]);
@@ -120,7 +122,7 @@ export default function ProjectsPage() {
       setShowCreateDialog(false);
       await fetchData();
     } catch (error) {
-      alert(error instanceof Error ? error.message : "创建失败");
+      notify(error instanceof Error ? error.message : "创建失败", "error");
     }
   };
 
@@ -160,10 +162,10 @@ export default function ProjectsPage() {
 
     try {
       const result = await api.put<{ approvalRequired?: boolean }>(`/api/projects/${projectId}`, { status: statusMap[action] });
-      if (result.approvalRequired) alert("项目状态变更审批已发起，可在审批中心查看进度。");
+      if (result.approvalRequired) notify("项目状态变更审批已发起，可在审批中心查看进度。", "info");
       await fetchData();
     } catch (error) {
-      alert(error instanceof Error ? error.message : "操作失败");
+      notify(error instanceof Error ? error.message : "操作失败", "error");
     }
   };
 

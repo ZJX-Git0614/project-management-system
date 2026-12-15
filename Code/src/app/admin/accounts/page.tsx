@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Plus, Pencil, Trash2, Lock, Power, PowerOff } from "lucide-react";
 import { useConfirm } from "@/components/confirm-provider";
+import { useSystemFeedback } from "@/components/system-feedback-provider";
 import { ModalDialog } from "@/components/modal-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -137,6 +138,7 @@ function EditAccountDialog({
 
 export default function AccountsPage() {
   const { user: currentUser } = useAuth();
+  const { notify } = useSystemFeedback();
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
   const [availableRoles, setAvailableRoles] = useState<RoleConfigItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -174,7 +176,7 @@ export default function AccountsPage() {
       await api.post("/api/accounts", { ...data, password: "88888888" });
       await fetchData();
     } catch (error) {
-      alert(error instanceof Error ? error.message : "创建失败");
+      notify(error instanceof Error ? error.message : "创建失败", "error");
     }
   };
 
@@ -195,7 +197,7 @@ export default function AccountsPage() {
       await fetchData();
       if (roleChangeMessage) setToastMsg("账号角色已更新，项目成员和权限已同步");
     } catch (error) {
-      alert(error instanceof Error ? error.message : "更新失败");
+      notify(error instanceof Error ? error.message : "更新失败", "error");
     }
   };
 
@@ -206,7 +208,7 @@ export default function AccountsPage() {
       await api.put(`/api/accounts/${account.id}`, { enabled: !account.enabled });
       await fetchData();
     } catch (error) {
-      alert(error instanceof Error ? error.message : `${action}失败`);
+      notify(error instanceof Error ? error.message : `${action}失败`, "error");
     }
   };
 
@@ -217,7 +219,7 @@ export default function AccountsPage() {
       setToastMsg(`密码已重置为 88888888`);
       await fetchData();
     } catch (error) {
-      alert(error instanceof Error ? error.message : "重置失败");
+      notify(error instanceof Error ? error.message : "重置失败", "error");
     }
   };
 
@@ -227,7 +229,7 @@ export default function AccountsPage() {
       await api.delete(`/api/accounts/${account.id}`);
       await fetchData();
     } catch (error) {
-      alert(error instanceof Error ? error.message : "删除失败");
+      notify(error instanceof Error ? error.message : "删除失败", "error");
     }
   };
 

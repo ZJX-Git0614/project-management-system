@@ -18,11 +18,23 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useConfirm } from "@/components/confirm-provider";
+import { useSystemFeedback } from "@/components/system-feedback-provider";
 import { usePermission } from "@/lib/use-permission";
 import { useCurrentProject } from "@/contexts/current-project-context";
 import { api } from "@/lib/api-client";
-import { TableContextMenu, type TableContextMenuAction, useTableContextMenu } from "@/components/table-context-menu";
+import {
+  TableContextMenu,
+  TableRowMenuTrigger,
+  type TableContextMenuAction,
+  useTableContextMenu,
+} from "@/components/table-context-menu";
 import { HierarchicalMultiSelect, type HierarchicalSelectOption } from "@/components/hierarchical-multi-select";
+import { isImeComposing } from "@/lib/keyboard-ime";
+import {
+  subscribeProjectDataChanged,
+  type ProjectDataChangedDetail,
+  type ProjectDataScope,
+} from "@/lib/project-data-events";
 import { cn } from "@/lib/utils";
 import { useModuleHistory } from "@/lib/use-module-history";
 import { useCommitOnOutsidePointer } from "@/lib/use-commit-on-outside-pointer";
@@ -116,6 +128,7 @@ const inlineTextareaClass = "min-h-14 min-w-[180px] resize-y rounded border-bord
 export default function RiskRegisterPage() {
   const { can } = usePermission();
   const confirm = useConfirm();
+  const { notify } = useSystemFeedback();
   const { currentProjectId } = useCurrentProject();
   const [riskItems, setRiskItems] = useState<RiskRegisterItem[]>([]);
   const [itemOptions, setItemOptions] = useState<ProjectItemOption[]>([]);
@@ -135,7 +148,19 @@ export default function RiskRegisterPage() {
   const [riskDropTarget, setRiskDropTarget] = useState<{ id: string; position: DropPosition } | null>(null);
   const [reordering, setReordering] = useState(false);
   const activeEditRowRef = useRef<HTMLTableRowElement>(null);
-  const { menu, openContextMenu, closeContextMenu } = useTableContextMenu();
+  const { menu, openContextMenu, openContextMenuAt, closeContextMenu } = useTableContextMenu();
+  const pendingExternalRefreshRef = useRef(false);
+  const pendingExternalScopesRef = useRef<Set<ProjectDataScope>>(new Set());
+  const editingCellRef = useRef(editingCell);
+  const draftRef = useRef(draft);
+
+  useEffect(() => {
+    editingCellRef.current = editingCell;
+  }, [editingCell]);
+
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
 
   const canCreate = can("risk-register:create");
   const canEdit = can("risk-register:edit");
@@ -170,6 +195,7 @@ export default function RiskRegisterPage() {
     undo,
     redo,
     runWithHistory,
+    clearHistory,
     undoEntry,
     redoEntry,
     historyBusy,
@@ -178,6 +204,10 @@ export default function RiskRegisterPage() {
     module: "RISK_REGISTER",
     enabled: Boolean(currentProjectId),
     onRestored: async (targetIds) => {
+      editingCellRef.current = null;
+      draftRef.current = null;
+      pendingExternalRefreshRef.current = false;
+      pendingExternalScopesRef.current.clear();
       setEditingCell(null);
       setEditValue("");
       editValueRef.current = "";
@@ -186,29 +216,62 @@ export default function RiskRegisterPage() {
       setSelectionAnchorId(targetIds.at(-1) ?? null);
       await fetchData();
     },
-    onError: (errorTitle, message) => alert(`${errorTitle}\n${message}`),
-    onWarning: (message) => alert(message),
+    onError: (errorTitle, message) => notify(`${errorTitle}\n${message}`, "error"),
+    onWarning: (message) => notify(message, "warning"),
   });
 
-  useEffect(() => {
+  const fetchOptions = useCallback(async () => {
     if (!currentProjectId) {
       setItemOptions([]);
       setTaskOptions([]);
       return;
     }
-    Promise.all([
-      api.get<ProjectItemOption[]>(`/api/weekly-items?projectId=${encodeURIComponent(currentProjectId)}`),
-      api.get<ProjectGanttTaskOption[]>(`/api/projects/${currentProjectId}/gantt-tasks`),
-    ])
-      .then(([items, tasks]) => {
-        setItemOptions(items.filter((item) => item.title.trim()));
-        setTaskOptions(tasks);
-      })
-      .catch(() => {
-        setItemOptions([]);
-        setTaskOptions([]);
-      });
+    try {
+      const [items, tasks] = await Promise.all([
+        api.get<ProjectItemOption[]>(`/api/weekly-items?projectId=${encodeURIComponent(currentProjectId)}`),
+        api.get<ProjectGanttTaskOption[]>(`/api/projects/${currentProjectId}/gantt-tasks`),
+      ]);
+      setItemOptions(items.filter((item) => item.title.trim()));
+      setTaskOptions(tasks);
+    } catch {
+      setItemOptions([]);
+      setTaskOptions([]);
+    }
   }, [currentProjectId]);
+
+  useEffect(() => {
+    void fetchOptions();
+  }, [fetchOptions]);
+
+  const applyExternalRefresh = useCallback((scopes: ProjectDataScope[]) => {
+    // 助手写入后旧的快照撤销栈可能把最新数据覆盖回去，直接清空。
+    clearHistory();
+    if (scopes.includes("risk-register")) void fetchData();
+    if (scopes.includes("weekly-items")) void fetchOptions();
+  }, [clearHistory, fetchData, fetchOptions]);
+
+  const flushPendingExternalRefresh = useCallback(() => {
+    if (!pendingExternalRefreshRef.current) return;
+    pendingExternalRefreshRef.current = false;
+    const scopes = [...pendingExternalScopesRef.current];
+    pendingExternalScopesRef.current.clear();
+    applyExternalRefresh(scopes);
+  }, [applyExternalRefresh]);
+
+  // 佳佳助手写入风险 / 事项后静默刷新；行内编辑期间延迟到保存或取消后补刷。
+  useEffect(() => subscribeProjectDataChanged(
+    ["risk-register", "weekly-items"],
+    currentProjectId,
+    (detail: ProjectDataChangedDetail) => {
+      if (editingCellRef.current !== null || draftRef.current !== null) {
+        pendingExternalRefreshRef.current = true;
+        detail.scopes.forEach((scope) => pendingExternalScopesRef.current.add(scope));
+        clearHistory();
+        return;
+      }
+      applyExternalRefresh(detail.scopes);
+    },
+  ), [applyExternalRefresh, clearHistory, currentProjectId]);
 
   const itemSelectOptions = useMemo<HierarchicalSelectOption[]>(() => {
     const taskById = new Map(taskOptions.map((task) => [task.id, task]));
@@ -251,7 +314,21 @@ export default function RiskRegisterPage() {
   }, [itemOptions, taskOptions]);
 
   // ---- 编辑态管理 ----
-  const closeEdit = () => { setEditingCell(null); setEditValue(""); editValueRef.current = ""; setValidationErrors([]); };
+  const closeEdit = () => {
+    editingCellRef.current = null;
+    setEditingCell(null);
+    setEditValue("");
+    editValueRef.current = "";
+    setValidationErrors([]);
+    flushPendingExternalRefresh();
+  };
+
+  const cancelCreate = () => {
+    draftRef.current = null;
+    setDraft(null);
+    setValidationErrors([]);
+    flushPendingExternalRefresh();
+  };
 
   const isEditing = (id: string, field: EditableRiskField) =>
     editingCell?.id === id && editingCell.field === field;
@@ -284,7 +361,7 @@ export default function RiskRegisterPage() {
       setRiskItems((prev) => prev.map((r) => (r.id === id ? { ...r, [field]: value } : r)));
       closeEdit();
     } catch (error) {
-      alert(error instanceof Error ? error.message : "保存失败");
+      notify(error instanceof Error ? error.message : "保存失败", "error");
     } finally {
       submittingRef.current = false;
     }
@@ -300,11 +377,12 @@ export default function RiskRegisterPage() {
       ));
       setRiskItems((prev) => prev.map((r) => (r.id === id ? normalizeRisk(updated) : r)));
     } catch (error) {
-      alert(error instanceof Error ? error.message : "保存失败");
+      notify(error instanceof Error ? error.message : "保存失败", "error");
     }
   };
 
   const handleEditKeyDown = (e: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    if (isImeComposing(e)) return;
     if (e.key === "Escape") { e.preventDefault(); closeEdit(); return; }
     if (e.key !== "Enter") return;
     if (e.currentTarget instanceof HTMLTextAreaElement && e.shiftKey) return;
@@ -313,10 +391,10 @@ export default function RiskRegisterPage() {
   };
 
   const handleCreateKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (isImeComposing(event)) return;
     if (event.key === "Escape") {
       event.preventDefault();
-      setDraft(null);
-      setValidationErrors([]);
+      cancelCreate();
       return;
     }
     if (event.key !== "Enter") return;
@@ -360,8 +438,10 @@ export default function RiskRegisterPage() {
         setRiskItems((prev) => [...prev, created]);
         setDraft(null);
       });
+      draftRef.current = null;
+      flushPendingExternalRefresh();
     } catch (error) {
-      alert(error instanceof Error ? error.message : "创建失败");
+      notify(error instanceof Error ? error.message : "创建失败", "error");
     } finally {
       submittingRef.current = false;
     }
@@ -415,7 +495,7 @@ export default function RiskRegisterPage() {
       setSelectedIds([]);
       setSelectionAnchorId(null);
     } catch (error) {
-      alert(error instanceof Error ? error.message : "删除失败");
+      notify(error instanceof Error ? error.message : "删除失败", "error");
     }
   };
 
@@ -428,7 +508,7 @@ export default function RiskRegisterPage() {
       setRiskItems((prev) => prev.filter((risk) => risk.id !== item.id));
       setSelectedIds((prev) => prev.filter((id) => id !== item.id));
     } catch (error) {
-      alert(error instanceof Error ? error.message : "删除失败");
+      notify(error instanceof Error ? error.message : "删除失败", "error");
     }
   };
 
@@ -447,7 +527,7 @@ export default function RiskRegisterPage() {
     const sourceRiskIds = operation === "INSERT" ? [] : clipboard?.riskIds ?? [];
     if (operation !== "INSERT" && (!clipboard || clipboard.projectId !== currentProjectId)) return;
     if (operation === "MOVE" && sourceRiskIds.includes(anchorRiskId)) {
-      alert("剪切的风险不能粘贴到自身，请选择其他目标行");
+      notify("剪切的风险不能粘贴到自身，请选择其他目标行", "warning");
       return;
     }
 
@@ -478,9 +558,9 @@ export default function RiskRegisterPage() {
         }
       }
     } catch (error) {
-      alert(error instanceof Error ? error.message : `${label}失败`);
+      notify(error instanceof Error ? error.message : `${label}失败`, "error");
     }
-  }, [clipboard, currentProjectId, fetchData, runWithHistory]);
+  }, [clipboard, currentProjectId, fetchData, notify, runWithHistory]);
 
   const riskContextActions = (item?: RiskRegisterItem, targetIds: string[] = []): TableContextMenuAction[] => {
     const clipboardReady = Boolean(clipboard && clipboard.projectId === currentProjectId);
@@ -531,6 +611,18 @@ export default function RiskRegisterPage() {
       setSelectionAnchorId(item.id);
     }
     openContextMenu(event, riskContextActions(item, targetIds), {
+      title: `${item.riskCode} · ${item.riskName}`,
+      description: targetIds.length > 1 ? `已选择 ${targetIds.length} 条风险` : undefined,
+    });
+  };
+
+  const openRiskContextMenuAt = (trigger: HTMLElement, item: RiskRegisterItem) => {
+    const targetIds = selectedIds.includes(item.id) ? selectedIds : [item.id];
+    if (!selectedIds.includes(item.id)) {
+      setSelectedIds([item.id]);
+      setSelectionAnchorId(item.id);
+    }
+    openContextMenuAt(trigger, riskContextActions(item, targetIds), {
       title: `${item.riskCode} · ${item.riskName}`,
       description: targetIds.length > 1 ? `已选择 ${targetIds.length} 条风险` : undefined,
     });
@@ -593,7 +685,7 @@ export default function RiskRegisterPage() {
       ));
       await fetchData();
     } catch (error) {
-      alert(error instanceof Error ? error.message : "排序保存失败");
+      notify(error instanceof Error ? error.message : "排序保存失败", "error");
       await fetchData();
     } finally {
       setReordering(false);
@@ -736,7 +828,7 @@ export default function RiskRegisterPage() {
                   <div className="flex items-center gap-2">
                     <Input type="date" value={draft.targetDate} onChange={(e) => updateDraft("targetDate", e.target.value)} className={`${inlineInputClass} w-[122px]`} />
                     <Button size="sm" className="h-7 text-xs" onClick={() => void submitCreate()}>保存</Button>
-                    <TableActionButton onClick={() => setDraft(null)}>取消</TableActionButton>
+                    <TableActionButton onClick={cancelCreate}>取消</TableActionButton>
                   </div>
                 </TableCell>
               </TableRow>
@@ -770,9 +862,9 @@ export default function RiskRegisterPage() {
                 onContextMenu={(event) => openRiskContextMenu(event, item)}
                 className={
                   editingCell?.id === item.id
-                    ? "align-top bg-primary/5"
+                    ? "group align-top bg-primary/5"
                     : [
-                        "cursor-grab align-top transition-[background,box-shadow,transform] duration-150 active:cursor-grabbing",
+                        "group cursor-grab align-top transition-[background,box-shadow,transform] duration-150 active:cursor-grabbing",
                         "bg-transparent",
                         "hover:bg-primary/5",
                         selectedIds.includes(item.id) ? "bg-primary/10 ring-1 ring-inset ring-primary/35" : "",
@@ -794,7 +886,13 @@ export default function RiskRegisterPage() {
                   }}
                   title="单击选择；Ctrl/Cmd 多选；Shift 连选"
                 >
-                  {index + 1}
+                  <div className="flex items-center justify-between gap-1">
+                    <span>{index + 1}</span>
+                    <TableRowMenuTrigger
+                      label={`打开风险「${item.riskName || item.riskCode}」操作菜单`}
+                      onOpen={(trigger) => openRiskContextMenuAt(trigger, item)}
+                    />
+                  </div>
                 </TableCell>
                 <TableCell className="whitespace-nowrap font-mono text-[11px] font-semibold text-muted-foreground">{item.riskCode || `Risk${String(index + 1).padStart(3, "0")}`}</TableCell>
                 <TableCell>

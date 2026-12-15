@@ -54,6 +54,7 @@ import {
   type GanttHistoryState,
 } from "@/lib/gantt-history";
 import { cn } from "@/lib/utils";
+import { subscribeProjectDataChanged } from "@/lib/project-data-events";
 import { ProjectStatus } from "@/domain/enums";
 import type { ProjectGanttTask, ProjectMember } from "@/domain/models";
 
@@ -475,6 +476,8 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
   const importInputRef = useRef<HTMLInputElement>(null);
   const processedAssistantAttachmentId = useRef<string | null>(null);
   const ganttCardRef = useRef<HTMLDivElement>(null);
+  const creatingParentIdRef = useRef<string | null>(null);
+  const pendingExternalRefreshRef = useRef(false);
   const [ganttPortalContainer, setGanttPortalContainer] = useState<HTMLElement | null>(null);
   const setGanttCardElement = useCallback((element: HTMLDivElement | null) => {
     ganttCardRef.current = element;
@@ -484,6 +487,10 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
   const { notify } = useSystemFeedback();
   const { can } = usePermission();
   const searchParams = useSearchParams();
+
+  useEffect(() => {
+    creatingParentIdRef.current = creatingParentId;
+  }, [creatingParentId]);
 
   const beginResourceAnalysisRequest = useCallback((): ResourceAnalysisRequestContext | null => {
     if (resourceAnalysisProjectIdRef.current !== projectId) return null;
@@ -624,6 +631,39 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
       document.removeEventListener("visibilitychange", refreshWbsAfterExternalAction);
     };
   }, [fetchTasks, loading]);
+
+  const clearGanttHistoryForExternalChange = useCallback(() => {
+    setHistorySession({ projectId, state: emptyGanttHistoryState() });
+    if (typeof window !== "undefined") {
+      window.sessionStorage.removeItem(`ceastar:gantt-history:v1:${projectId}`);
+    }
+  }, [projectId]);
+
+  const applyExternalRefresh = useCallback(() => {
+    // 助手写入后旧的快照撤销栈可能把最新数据覆盖回去，直接清空。
+    clearGanttHistoryForExternalChange();
+    void fetchTasks({ forceFresh: true, refreshResourceAnalysis: false });
+    void fetchBaselineOverview();
+  }, [clearGanttHistoryForExternalChange, fetchBaselineOverview, fetchTasks]);
+
+  const flushPendingExternalRefresh = useCallback(() => {
+    if (!pendingExternalRefreshRef.current || creatingParentIdRef.current !== null) return;
+    pendingExternalRefreshRef.current = false;
+    applyExternalRefresh();
+  }, [applyExternalRefresh]);
+
+  // 佳佳助手写入甘特 / 项目后静默刷新；新建任务或行内输入期间延迟到结束编辑后补刷。
+  useEffect(() => subscribeProjectDataChanged(["gantt", "project"], projectId, () => {
+    const active = document.activeElement;
+    const inlineEditing = active instanceof HTMLElement
+      && Boolean(ganttCardRef.current?.contains(active))
+      && active.matches("input, textarea, select, [contenteditable='true']");
+    if (creatingParentIdRef.current !== null || inlineEditing) {
+      pendingExternalRefreshRef.current = true;
+      return;
+    }
+    applyExternalRefresh();
+  }), [applyExternalRefresh, projectId]);
 
   useEffect(() => {
     const state = typeof window === "undefined"
@@ -1082,9 +1122,9 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
         },
       );
       setImportPreview(null);
-      alert(mode === "MERGE"
+      notify(mode === "MERGE"
         ? `已合并更新 ${body.data.updatedCount} 个任务，新增 ${body.data.createdCount} 个任务`
-        : `已追加导入 ${body.data.createdCount} 个任务`);
+        : `已追加导入 ${body.data.createdCount} 个任务`, "success");
     } catch (error) {
       setOperationError({ title: "计划导入失败", message: error instanceof Error ? error.message : "导入失败" });
     } finally {
@@ -1157,6 +1197,7 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
 
   const startCreate = async (parentTask?: ProjectGanttTask) => {
     const parentId = parentTask?.id ?? null;
+    creatingParentIdRef.current = parentId ?? "root";
     setCreatingParentId(parentId ?? "root");
     try {
       await runWithSnapshotHistory("新增任务", { taskIds: [], anchorTaskId: parentTask?.id }, async () => {
@@ -1181,9 +1222,11 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
         return created;
       });
     } catch (error) {
-      alert(error instanceof Error ? error.message : "新建失败");
+      notify(error instanceof Error ? error.message : "新建失败", "error");
     } finally {
+      creatingParentIdRef.current = null;
       setCreatingParentId(null);
+      flushPendingExternalRefresh();
     }
   };
 
@@ -1214,7 +1257,7 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
         });
       }
     } catch (error) {
-      alert(error instanceof Error ? error.message : "保存失败");
+      notify(error instanceof Error ? error.message : "保存失败", "error");
       await fetchTasks();
     } finally {
       setSavingTaskId(null);
@@ -1250,23 +1293,23 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
       && nextDraft.durationDays > 0
       && nextDraft.taskMode === "DURATION_FORWARD"
     )) {
-      alert("工期留空或按 0.5 天为单位填写；工期固定正排需要计划开始时间");
+      notify("工期留空或按 0.5 天为单位填写；工期固定正排需要计划开始时间", "warning");
       return;
     }
     if (nextDraft.taskMode === "DURATION_BACKWARD" && nextDraft.durationDays > 0 && !nextDraft.endDate) {
-      alert("工期固定倒排需要计划完成时间");
+      notify("工期固定倒排需要计划完成时间", "warning");
       return;
     }
     if (nextDraft.taskMode === "DATES_FIXED" && Boolean(nextDraft.startDate) !== Boolean(nextDraft.endDate)) {
-      alert("日期固定需要同时填写计划开始和计划完成时间");
+      notify("日期固定需要同时填写计划开始和计划完成时间", "warning");
       return;
     }
     if (nextDraft.progress < 0 || nextDraft.progress > 100) {
-      alert("当前进度必须在 0-100 之间");
+      notify("当前进度必须在 0-100 之间", "warning");
       return;
     }
     if (nextDraft.estimatedWorkHours < 0 || nextDraft.actualWorkHours < 0) {
-      alert("预计工时和实际工时不能小于 0");
+      notify("预计工时和实际工时不能小于 0", "warning");
       return;
     }
     const progressColumns = new Set(["progress", "actualStartDate", "actualEndDate", "actualWorkHours"]);
@@ -1300,7 +1343,7 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
       }
       await saveTaskUpdate(task, nextDraft, columnKey);
     } catch (error) {
-      alert(error instanceof Error ? error.message : "排期影响分析失败");
+      notify(error instanceof Error ? error.message : "排期影响分析失败", "error");
       await fetchTasks();
     } finally {
       setSavingTaskId(null);
@@ -1343,10 +1386,10 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
         });
       }
       if (deletedTaskCount > 0 && (detachedWeeklyItemCount > 0 || affectedRiskCount > 0)) {
-        alert("已删除 " + deletedTaskCount + " 条甘特任务，并更新 " + detachedWeeklyItemCount + " 条事项的任务关联、" + affectedRiskCount + " 条风险的受影响任务范围；风险与事项的关联保持不变，可撤销恢复。");
+        notify("已删除 " + deletedTaskCount + " 条甘特任务，并更新 " + detachedWeeklyItemCount + " 条事项的任务关联、" + affectedRiskCount + " 条风险的受影响任务范围；风险与事项的关联保持不变，可撤销恢复。", "info");
       }
     } catch (error) {
-      alert(error instanceof Error ? error.message : "删除失败");
+      notify(error instanceof Error ? error.message : "删除失败", "error");
     } finally {
       await fetchTasks();
       setDeletingSelected(false);
@@ -1442,7 +1485,7 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
         await fetchTasks();
       });
     } catch (error) {
-      alert(error instanceof Error ? error.message : "排序保存失败");
+      notify(error instanceof Error ? error.message : "排序保存失败", "error");
       await fetchTasks();
     } finally {
       setReordering(false);
@@ -1463,7 +1506,7 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
         setTasks(result.tasks);
       });
     } catch (error) {
-      alert(error instanceof Error ? error.message : "任务层级调整失败");
+      notify(error instanceof Error ? error.message : "任务层级调整失败", "error");
       await fetchTasks();
     } finally {
       setHierarchyChanging(false);
@@ -1612,10 +1655,10 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
           snapshotId: entry.beforeSnapshotId,
           actionLabel: `撤销：${entry.label}`,
         });
-        if (result.warnings?.length) alert(`${result.message}\n\n注意：\n${result.warnings.join("\n")}`);
+        if (result.warnings?.length) notify(`${result.message}\n\n注意：\n${result.warnings.join("\n")}`, "warning");
       } else {
         const result = await api.post<GanttRestoreResult>(`/api/projects/${projectId}/gantt-tasks/deletions/${entry.deletionBatchId}/restore`);
-        if (result.warnings?.length) alert(`${result.message}\n\n注意：\n${result.warnings.join("\n")}`);
+        if (result.warnings?.length) notify(`${result.message}\n\n注意：\n${result.warnings.join("\n")}`, "warning");
       }
       await fetchTasks();
       setCurrentHistory((state) => ({ ...state, cursor: Math.max(-1, state.cursor - 1) }));
@@ -1638,7 +1681,7 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
           snapshotId: entry.afterSnapshotId,
           actionLabel: `重做：${entry.label}`,
         });
-        if (result.warnings?.length) alert(`${result.message}\n\n注意：\n${result.warnings.join("\n")}`);
+        if (result.warnings?.length) notify(`${result.message}\n\n注意：\n${result.warnings.join("\n")}`, "warning");
       } else {
         const result = await api.post<GanttDeleteResult>(`/api/projects/${projectId}/gantt-tasks/deletions/${entry.deletionBatchId}/redo`);
         if (result.deletionBatchId) {
@@ -1794,6 +1837,13 @@ export const ProjectGanttPanel = ({ projectId, projectStatus }: ProjectGanttPane
     <div className="space-y-4">
       <Card
         ref={setGanttCardElement}
+        onBlurCapture={(event) => {
+          if (!pendingExternalRefreshRef.current) return;
+          const nextTarget = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+          if (nextTarget && ganttCardRef.current?.contains(nextTarget)) return;
+          if (nextTarget instanceof Element && nextTarget.closest('[data-slot="dropdown-menu-content"], [role="menu"], [role="dialog"]')) return;
+          flushPendingExternalRefresh();
+        }}
         className={cn(
           fullScreen && "fixed inset-0 z-[120] flex h-screen w-screen flex-col overflow-hidden rounded-none border-0 bg-background",
         )}

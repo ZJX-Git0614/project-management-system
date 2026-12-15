@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/table";
 import { useConfirm } from "@/components/confirm-provider";
 import { ModalDialog } from "@/components/modal-dialog";
+import { useSystemFeedback } from "@/components/system-feedback-provider";
 import { usePermission } from "@/lib/use-permission";
 import { api } from "@/lib/api-client";
 import { ProjectGanttPanel } from "@/components/project-gantt-panel";
@@ -179,6 +180,7 @@ const ProjectInfoTab = ({ projectId, onRefresh }: { projectId: string; onRefresh
   const [members, setMembers] = useState<ProjectMember[]>([]);
   const [loading, setLoading] = useState(true);
   const confirm = useConfirm();
+  const { notify } = useSystemFeedback();
   const { can, canAny } = usePermission();
   const [editOpen, setEditOpen] = useState(false);
   const [memberDialogOpen, setMemberDialogOpen] = useState(false);
@@ -239,7 +241,7 @@ const ProjectInfoTab = ({ projectId, onRefresh }: { projectId: string; onRefresh
 
   const handleUpdate = async () => {
     if (startDate && expectedEndDate && expectedEndDate < startDate) {
-      alert("预计结项时间不能早于项目 T0");
+      notify("预计结项时间不能早于项目 T0", "warning");
       return;
     }
     try {
@@ -255,7 +257,7 @@ const ProjectInfoTab = ({ projectId, onRefresh }: { projectId: string; onRefresh
       await fetchProject();
       onRefresh();
     } catch (error) {
-      alert(error instanceof Error ? error.message : "保存失败");
+      notify(error instanceof Error ? error.message : "保存失败", "error");
     }
   };
 
@@ -277,11 +279,11 @@ const ProjectInfoTab = ({ projectId, onRefresh }: { projectId: string; onRefresh
 
     try {
       const result = await api.put<{ approvalRequired?: boolean }>(`/api/projects/${projectId}`, { status: statusMap[action] });
-      if (result.approvalRequired) alert("项目状态变更审批已发起，可在审批中心查看进度。");
+      if (result.approvalRequired) notify("项目状态变更审批已发起，可在审批中心查看进度。", "info");
       await fetchProject();
       onRefresh();
     } catch (error) {
-      alert(error instanceof Error ? error.message : "操作失败");
+      notify(error instanceof Error ? error.message : "操作失败", "error");
     }
   };
 
@@ -291,7 +293,7 @@ const ProjectInfoTab = ({ projectId, onRefresh }: { projectId: string; onRefresh
       const impact = await api.get<MemberRemovalImpact>(`/api/projects/${projectId}/members/${member.id}`);
       setMemberRemovalImpact(impact);
     } catch (error) {
-      alert(error instanceof Error ? error.message : "读取成员负责事项失败");
+      notify(error instanceof Error ? error.message : "读取成员负责事项失败", "error");
     } finally {
       setMemberRemovalLoadingId(null);
     }
@@ -499,6 +501,7 @@ const RemoveMemberDialog = ({
 }) => {
   const [replacementMemberId, setReplacementMemberId] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const { notify } = useSystemFeedback();
   const needsAssignmentChoice = impact.totalAssignments > 0;
   const canSubmit = !needsAssignmentChoice || Boolean(replacementMemberId);
 
@@ -514,7 +517,7 @@ const RemoveMemberDialog = ({
       await api.delete(`/api/projects/${projectId}/members/${impact.member.id}?${query.toString()}`);
       await onSuccess();
     } catch (error) {
-      alert(error instanceof Error ? error.message : "移除失败");
+      notify(error instanceof Error ? error.message : "移除失败", "error");
     } finally {
       setSubmitting(false);
     }
@@ -663,6 +666,7 @@ const AddMemberDialog = ({
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const { notify } = useSystemFeedback();
 
   useEffect(() => {
     api.get<AccountItem[]>("/api/accounts")
@@ -688,7 +692,7 @@ const AddMemberDialog = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!accountId) {
-      alert("请选择人员");
+      notify("请选择人员", "warning");
       return;
     }
     setSubmitting(true);
@@ -700,7 +704,7 @@ const AddMemberDialog = ({
       });
       await onSuccess();
     } catch (err) {
-      alert(err instanceof Error ? err.message : "添加失败");
+      notify(err instanceof Error ? err.message : "添加失败", "error");
     } finally {
       setSubmitting(false);
     }

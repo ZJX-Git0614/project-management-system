@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/card";
 import { ModalDialog } from "@/components/modal-dialog";
 import { useConfirm } from "@/components/confirm-provider";
+import { useSystemFeedback } from "@/components/system-feedback-provider";
 import {
   Table,
   TableBody,
@@ -80,6 +81,7 @@ const describeRoleImpact = (impact: RoleReferenceImpact) => {
 export default function RoleConfigPage() {
   const { can } = usePermission();
   const { refreshPermissionTree } = usePermissionContext();
+  const { notify } = useSystemFeedback();
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
   const [roleConfigs, setRoleConfigs] = useState<RoleConfigItem[]>([]);
@@ -178,7 +180,7 @@ export default function RoleConfigPage() {
       setPermissionDialog({ open: true, mode: "edit", roleName: roleName, fromNewRole: true });
       void result;
     } catch (error) {
-      alert(error instanceof Error ? error.message : "添加失败");
+      notify(error instanceof Error ? error.message : "添加失败", "error");
     } finally {
       setSubmitting(false);
     }
@@ -208,7 +210,7 @@ export default function RoleConfigPage() {
       await api.delete(`/api/role-config/${item.id}?confirmed=true`);
       await fetchData();
     } catch (error) {
-      alert(error instanceof Error ? error.message : "删除失败");
+      notify(error instanceof Error ? error.message : "删除失败", "error");
     }
   };
 
@@ -245,7 +247,7 @@ export default function RoleConfigPage() {
       closeEditDialog();
       await fetchData();
     } catch (error) {
-      alert(error instanceof Error ? error.message : "编辑失败");
+      notify(error instanceof Error ? error.message : "编辑失败", "error");
     }
   };
 
@@ -268,7 +270,7 @@ export default function RoleConfigPage() {
       await refreshPermissionTree();
       closePermissionWithToast("保存成功");
     } catch (error) {
-      alert(error instanceof Error ? error.message : "保存失败");
+      notify(error instanceof Error ? error.message : "保存失败", "error");
     }
   };
 

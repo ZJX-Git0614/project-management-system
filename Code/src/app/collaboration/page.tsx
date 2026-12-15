@@ -15,6 +15,8 @@ import { useSystemFeedback } from "@/components/system-feedback-provider";
 import { useCurrentProject } from "@/contexts/current-project-context";
 import type { ProjectMember } from "@/domain/models";
 import { api } from "@/lib/api-client";
+import { isImeComposing } from "@/lib/keyboard-ime";
+import { subscribeProjectDataChanged } from "@/lib/project-data-events";
 import { cn } from "@/lib/utils";
 import { usePermission } from "@/lib/use-permission";
 
@@ -118,6 +120,18 @@ export default function CollaborationPage() {
 
   useEffect(() => { void loadThreads(); }, [loadThreads]);
   useEffect(() => { void loadThread(selectedId, true); }, [loadThread, selectedId]);
+
+  const selectedIdRef = useRef(selectedId);
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
+  // 佳佳助手创建会话 / 发送协同消息后静默刷新列表与当前会话。
+  useEffect(() => subscribeProjectDataChanged(["collaboration"], currentProjectId, () => {
+    void loadThreads();
+    const threadId = selectedIdRef.current;
+    if (threadId) void loadThread(threadId);
+  }), [currentProjectId, loadThread, loadThreads]);
 
   useEffect(() => {
     const token = api.getToken();
@@ -336,6 +350,7 @@ export default function CollaborationPage() {
                       </div>
                     )}
                     <Textarea value={message} onChange={(event) => setMessage(event.target.value)} onKeyDown={(event) => {
+                      if (isImeComposing(event)) return;
                       if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendMessage(); }
                     }} className="min-h-20 resize-none text-xs" placeholder="输入消息，Enter 发送，Shift+Enter 换行" />
                     <div className="mt-2 flex flex-wrap items-center gap-2">

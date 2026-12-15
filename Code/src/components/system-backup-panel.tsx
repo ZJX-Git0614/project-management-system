@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Cloud, CloudUpload, DatabaseBackup, Download, Folder, FolderOpen, HardDrive, Save, Search, ShieldCheck } from "lucide-react";
 
 import { useConfirm } from "@/components/confirm-provider";
+import { useSystemFeedback } from "@/components/system-feedback-provider";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -89,6 +90,7 @@ const statusLabel: Record<string, string> = {
 
 export function SystemBackupPanel() {
   const confirm = useConfirm();
+  const { notify } = useSystemFeedback();
   const restoreInputRef = useRef<HTMLInputElement>(null);
   const [data, setData] = useState<BackupData | null>(null);
   const [draft, setDraft] = useState<BackupDraft | null>(null);
@@ -287,7 +289,7 @@ export function SystemBackupPanel() {
         token?: string;
         user?: Parameters<typeof api.saveAuth>[1];
       }>("/api/admin/system-data/backups/restore", formData);
-      alert(result.message);
+      notify(result.message, "success");
       if (result.sessionPreserved && result.token && result.user) {
         api.saveAuth(result.token, result.user);
         window.location.reload();

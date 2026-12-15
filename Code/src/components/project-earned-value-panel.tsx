@@ -8,6 +8,7 @@ import { GanttDateField } from "@/components/gantt-date-field";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableEmptyState, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useSystemFeedback } from "@/components/system-feedback-provider";
 import { ProjectStatus } from "@/domain/enums";
 import { api } from "@/lib/api-client";
 import { calculateEarnedValue, type EarnedValueTaskInput, type EarnedValueTaskResult } from "@/lib/earned-value";
@@ -61,6 +62,7 @@ const tone = (value: number | null, inverse = false) => {
 };
 
 export const ProjectEarnedValuePanel = ({ projectId, projectStatus }: ProjectEarnedValuePanelProps) => {
+  const { notify } = useSystemFeedback();
   const [tasks, setTasks] = useState<EarnedValueTaskInput[]>([]);
   const [budgetItems, setBudgetItems] = useState<EarnedValueApiResponse["budgetItems"]>([]);
   const [budgetSummary, setBudgetSummary] = useState<EarnedValueApiResponse["budgetSummary"]>({ projectBudget: 0, linkedBudgetItems: 0, blendedHourlyCost: 0 });
@@ -83,11 +85,11 @@ export const ProjectEarnedValuePanel = ({ projectId, projectStatus }: ProjectEar
       setBudgetItems(response.budgetItems);
       setBudgetSummary(response.budgetSummary);
     } catch (error) {
-      alert(error instanceof Error ? error.message : "加载挣值分析失败");
+      notify(error instanceof Error ? error.message : "加载挣值分析失败", "error");
     } finally {
       setLoading(false);
     }
-  }, [projectId, statusDate]);
+  }, [notify, projectId, statusDate]);
 
   useEffect(() => {
     void fetchData();
@@ -127,7 +129,7 @@ export const ProjectEarnedValuePanel = ({ projectId, projectStatus }: ProjectEar
       });
       await fetchData(statusDate);
     } catch (error) {
-      alert(error instanceof Error ? error.message : "保存挣值数据失败");
+      notify(error instanceof Error ? error.message : "保存挣值数据失败", "error");
     } finally {
       setSaving(false);
     }

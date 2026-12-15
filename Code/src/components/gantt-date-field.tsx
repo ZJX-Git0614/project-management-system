@@ -11,6 +11,7 @@ import {
   splitGanttDate,
   type GanttDateParts,
 } from "@/lib/gantt-date-input";
+import { isImeComposing } from "@/lib/keyboard-ime";
 import { cn } from "@/lib/utils";
 
 interface GanttDateFieldProps {
@@ -107,6 +108,7 @@ export const GanttDateField = ({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposing(event)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       resetParts();
