@@ -1,16 +1,18 @@
 import { NextRequest } from "next/server";
 
-import { ensureMutableProject, err, ok } from "@/lib/api-utils";
+import { ensureMutableProject, err, forbidden, ok } from "@/lib/api-utils";
 import { placeRowsAroundAnchor, normalizeStructureCount, type FlatRowPosition } from "@/lib/flat-row-structure";
 import { prisma } from "@/lib/prisma";
-import { requireUser, userHasPermission } from "@/lib/server-auth";
-import { renumberWeeklyMatterCodes } from "@/lib/weekly-matter-codes";
+import { requireProjectAccess } from "@/lib/project-access";
+import { acquireProjectWriteLock } from "@/lib/pg-project-lock";
+import { isAuthFailure, requireUser, userHasPermission } from "@/lib/server-auth";
+import { renumberProjectWeeklyItemsInTx } from "@/lib/weekly-matter-codes";
 
 type StructureOperation = "INSERT" | "COPY" | "MOVE";
 
 export async function POST(req: NextRequest) {
   const user = await requireUser(req);
-  if ("status" in user) return user;
+  if (isAuthFailure(user)) return user;
 
   const body = await req.json();
   const projectId = String(body.projectId ?? "").trim();
@@ -18,10 +20,14 @@ export async function POST(req: NextRequest) {
   const operation = body.operation as StructureOperation;
   const position = body.position as FlatRowPosition;
   if (!projectId || !anchorItemId) return err("项目和目标事项不能为空");
+
+  const accessError = await requireProjectAccess(user, projectId);
+  if (accessError) return accessError;
+
   if (!["INSERT", "COPY", "MOVE"].includes(operation)) return err("不支持的事项结构操作");
   if (position !== "BEFORE" && position !== "AFTER") return err("事项插入位置无效");
   const permission = operation === "MOVE" ? "weekly-items:edit" : "weekly-items:create";
-  if (!(await userHasPermission(user, permission))) return err("权限不足", 403);
+  if (!(await userHasPermission(user, permission))) return forbidden();
 
   const mutableError = await ensureMutableProject(projectId);
   if (mutableError) return mutableError;
@@ -33,6 +39,8 @@ export async function POST(req: NextRequest) {
 
   try {
     const result = await prisma.$transaction(async (tx) => {
+      // 写事务首行加项目级咨询锁，串行化同一项目的事项结构变更与重编号
+      await acquireProjectWriteLock(tx, projectId, "weekly-item");
       const currentItems = await tx.weeklyItem.findMany({
         where: { projectId },
         orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }, { id: "asc" }],
@@ -110,14 +118,14 @@ export async function POST(req: NextRequest) {
       const rowsToPlace = operation === "MOVE" ? sourceItems : createdItems;
       const allItems = operation === "MOVE" ? currentItems : [...currentItems, ...createdItems];
       const orderedItems = placeRowsAroundAnchor(allItems, rowsToPlace, anchorItemId, position);
-      const renumberedItems = renumberWeeklyMatterCodes(
-        orderedItems.map((item, index) => ({ ...item, sortOrder: index + 1 })),
-      );
-
-      await Promise.all(renumberedItems.map((item) => tx.weeklyItem.update({
-        where: { id: item.id },
-        data: { sortOrder: item.sortOrder, matterCode: item.matterCode },
-      })));
+      for (let index = 0; index < orderedItems.length; index += 1) {
+        const item = orderedItems[index];
+        if (item.sortOrder === index + 1) continue;
+        await tx.weeklyItem.update({
+          where: { id: item.id },
+          data: { sortOrder: index + 1 },
+        });
+      }
 
       const label = operation === "INSERT" ? "插入事项" : operation === "COPY" ? "复制粘贴事项" : "剪切移动事项";
       await tx.operationHistory.create({
@@ -130,6 +138,9 @@ export async function POST(req: NextRequest) {
           detail: label,
         },
       });
+
+      // 结构变更完成后在事务末尾对全项目事项统一重编号
+      await renumberProjectWeeklyItemsInTx(tx, projectId);
 
       return {
         createdItemIds: createdItems.map((item) => item.id),

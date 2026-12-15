@@ -120,3 +120,74 @@ describe("POST /api/projects/:id/gantt-tasks", () => {
     });
   });
 });
+
+describe("project access isolation on /api/projects/:id/gantt-tasks", () => {
+  const member = {
+    userId: "user-member",
+    displayName: "项目成员",
+    assignedRoleNames: ["项目成员"],
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.getAuthenticatedUser.mockResolvedValue(member);
+    mocks.userHasPermission.mockResolvedValue(true);
+    mocks.projectFindUnique.mockResolvedValue({ id: "project-1", status: "IN_PROGRESS", startDate: "" });
+    mocks.getOrderedGanttTasks.mockResolvedValue([]);
+    mocks.serializeGanttTaskList.mockReturnValue([]);
+    mocks.transaction.mockImplementation(async (callback) => callback(mocks.tx));
+  });
+
+  it("returns 403 for a non-member requesting another project's tasks", async () => {
+    mocks.memberFindFirst.mockResolvedValue(null);
+    const { GET } = await import("./route");
+    const response = await GET(new NextRequest("http://localhost/api/projects/project-1/gantt-tasks"), {
+      params: Promise.resolve({ id: "project-1" }),
+    });
+    const body = await response.json();
+
+    expect(response.status).toBe(403);
+    expect(body).toMatchObject({ success: false, error: "权限不足" });
+    expect(mocks.memberFindFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ projectId: "project-1" }),
+    }));
+    expect(mocks.projectFindUnique).not.toHaveBeenCalled();
+    expect(mocks.getOrderedGanttTasks).not.toHaveBeenCalled();
+  });
+
+  it("lets a project member read the task list", async () => {
+    mocks.memberFindFirst.mockResolvedValue({ id: "member-1" });
+    const { GET } = await import("./route");
+    const response = await GET(new NextRequest("http://localhost/api/projects/project-1/gantt-tasks"), {
+      params: Promise.resolve({ id: "project-1" }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(mocks.projectFindUnique).toHaveBeenCalledWith({ where: { id: "project-1" } });
+    expect(mocks.getOrderedGanttTasks).toHaveBeenCalledWith("project-1");
+  });
+
+  it("rejects task creation by a non-member before touching project data", async () => {
+    mocks.memberFindFirst.mockResolvedValue(null);
+    const { POST } = await import("./route");
+    const response = await POST(new NextRequest("http://localhost/api/projects/project-1/gantt-tasks", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ taskName: "越权任务", startDate: "2026-08-04", durationDays: 1 }),
+    }), { params: Promise.resolve({ id: "project-1" }) });
+
+    expect(response.status).toBe(403);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it("keeps the functional permission check ahead of the project access lookup", async () => {
+    mocks.userHasPermission.mockResolvedValue(false);
+    const { GET } = await import("./route");
+    const response = await GET(new NextRequest("http://localhost/api/projects/project-1/gantt-tasks"), {
+      params: Promise.resolve({ id: "project-1" }),
+    });
+
+    expect(response.status).toBe(403);
+    expect(mocks.memberFindFirst).not.toHaveBeenCalled();
+  });
+});

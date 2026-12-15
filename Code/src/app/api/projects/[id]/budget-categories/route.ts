@@ -1,8 +1,10 @@
 import { NextRequest } from "next/server";
 
 import { prisma } from "@/lib/prisma";
-import { getUserFromRequest } from "@/lib/auth";
-import { ensureMutableProject, err, notFound, ok, unauthorized } from "@/lib/api-utils";
+import { ensureMutableProject, err, notFound, ok } from "@/lib/api-utils";
+import { acquireProjectWriteLock } from "@/lib/pg-project-lock";
+import { requireProjectAccess } from "@/lib/project-access";
+import { isAuthFailure, requirePermission } from "@/lib/server-auth";
 import { BudgetCategoryKind } from "@/domain/enums";
 
 const VALID_KINDS = new Set<string>(Object.values(BudgetCategoryKind));
@@ -33,8 +35,10 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const { id } = await params;
-  const user = getUserFromRequest(req);
-  if (!user) return unauthorized();
+  const user = await requirePermission(req, "project-budget:view");
+  if (isAuthFailure(user)) return user;
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
 
   const project = await prisma.project.findUnique({ where: { id } });
   if (!project) return notFound("项目");
@@ -52,8 +56,10 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const { id } = await params;
-  const user = getUserFromRequest(req);
-  if (!user) return unauthorized();
+  const user = await requirePermission(req, "project-budget:category-manage");
+  if (isAuthFailure(user)) return user;
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
 
   const mutableError = await ensureMutableProject(id);
   if (mutableError) return mutableError;
@@ -69,19 +75,22 @@ export async function POST(
   if (!Number.isFinite(sortOrder)) return err("排序必须为整数");
 
   try {
-    const category = await prisma.projectBudgetCategory.create({
-      data: { projectId: id, name, kind, description, sortOrder },
-    });
-
-    await prisma.operationHistory.create({
-      data: {
-        projectId: id,
-        entityType: "PROJECT_BUDGET_CATEGORY",
-        entityId: category.id,
-        actionType: "CREATE",
-        operator: user.displayName,
-        detail: `新增预算分类「${name}（${kind}）」`,
-      },
+    const category = await prisma.$transaction(async (tx) => {
+      await acquireProjectWriteLock(tx, id, "project-budget");
+      const created = await tx.projectBudgetCategory.create({
+        data: { projectId: id, name, kind, description, sortOrder },
+      });
+      await tx.operationHistory.create({
+        data: {
+          projectId: id,
+          entityType: "PROJECT_BUDGET_CATEGORY",
+          entityId: created.id,
+          actionType: "CREATE",
+          operator: user.displayName,
+          detail: `新增预算分类「${name}（${kind}）」`,
+        },
+      });
+      return created;
     });
 
     return ok(serialize(category), 201);

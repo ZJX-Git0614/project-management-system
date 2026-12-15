@@ -2,10 +2,9 @@ import { rm } from "node:fs/promises";
 import { NextRequest } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { getUserFromRequest } from "@/lib/auth";
-import { forbidden, ok, unauthorized, err, notFound } from "@/lib/api-utils";
-import { ADMIN_ROLE_NAME } from "@/lib/permissions";
+import { ok, err, notFound } from "@/lib/api-utils";
 import { getProjectDocumentDirectory } from "@/lib/project-document-storage";
+import { isAuthFailure, requireSystemAdmin } from "@/lib/server-auth";
 
 type CleanupModuleId =
   | "project-members"
@@ -39,19 +38,6 @@ const BUSINESS_MODULE_IDS = CLEANUP_MODULES
   .map((item) => item.id);
 
 const MODULE_LABEL_BY_ID = Object.fromEntries(CLEANUP_MODULES.map((item) => [item.id, item.label])) as Record<CleanupModuleId, string>;
-
-async function requireAdmin(req: NextRequest) {
-  const user = getUserFromRequest(req);
-  if (!user) return { response: unauthorized() };
-
-  const account = await prisma.userAccount.findUnique({ where: { id: user.userId } });
-  if (!account) return { response: unauthorized() };
-
-  const roleNames = JSON.parse(account.assignedRoleNames) as string[];
-  if (!roleNames.includes(ADMIN_ROLE_NAME)) return { response: forbidden() };
-
-  return { user: { ...user, displayName: account.displayName } };
-}
 
 async function countModule(projectId: string, moduleId: CleanupModuleId): Promise<number> {
   if (moduleId === "project-members") return prisma.projectMember.count({ where: { projectId } });
@@ -120,8 +106,8 @@ async function deleteModule(tx: Prisma.TransactionClient, projectId: string, mod
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireAdmin(req);
-  if ("response" in auth) return auth.response;
+  const user = await requireSystemAdmin(req);
+  if (isAuthFailure(user)) return user;
 
   const projects = await prisma.project.findMany({
     orderBy: [{ createdAt: "desc" }],
@@ -159,8 +145,8 @@ export async function GET(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const auth = await requireAdmin(req);
-  if ("response" in auth) return auth.response;
+  const user = await requireSystemAdmin(req);
+  if (isAuthFailure(user)) return user;
 
   const body = await req.json().catch(() => ({}));
   const moduleId = String(body.moduleId ?? "") as CleanupModuleId;
@@ -185,7 +171,7 @@ export async function DELETE(req: NextRequest) {
       await tx.adminAuditLog.create({
         data: {
           actionType: "DELETE_PROJECT",
-          operator: auth.user.displayName,
+          operator: user.displayName,
           projectId,
           projectName: project.name,
           detail,
@@ -206,14 +192,14 @@ export async function DELETE(req: NextRequest) {
         entityType: "ADMIN_DATA_CLEANUP",
         entityId: `${moduleId}:${projectId}`,
         actionType: "DELETE",
-        operator: auth.user.displayName,
+        operator: user.displayName,
         detail,
       },
     });
     await tx.adminAuditLog.create({
       data: {
         actionType: "DELETE_MODULE_DATA",
-        operator: auth.user.displayName,
+        operator: user.displayName,
         projectId,
         projectName: project.name,
         detail,

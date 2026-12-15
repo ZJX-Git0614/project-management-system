@@ -1,8 +1,9 @@
 import { NextRequest } from "next/server"
 import { prisma } from "@/lib/prisma"
-import { ok, err, forbidden, notFound, unauthorizedFromRequest } from "@/lib/api-utils"
+import { ok, err, notFound } from "@/lib/api-utils"
 import { replaceGanttOwnerMember } from "@/lib/gantt-owner-service"
-import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth"
+import { requireProjectAccess } from "@/lib/project-access"
+import { isAuthFailure, requirePermission } from "@/lib/server-auth"
 
 const UNASSIGNED_REPLACEMENT = "__UNASSIGNED__"
 
@@ -85,9 +86,10 @@ export async function GET(
   { params }: { params: Promise<{ id: string; memberId: string }> }
 ) {
   const { id, memberId } = await params
-  const user = await getAuthenticatedUser(req)
-  if (!user) return unauthorizedFromRequest(req)
-  if (!await userHasPermission(user, "project-members:delete")) return forbidden()
+  const user = await requirePermission(req, "project-members:delete")
+  if (isAuthFailure(user)) return user
+  const accessError = await requireProjectAccess(user, id)
+  if (accessError) return accessError
 
   const project = await prisma.project.findUnique({ where: { id }, select: { id: true } })
   if (!project) return notFound("项目")
@@ -102,9 +104,10 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string; memberId: string }> }
 ) {
   const { id, memberId } = await params
-  const user = await getAuthenticatedUser(req)
-  if (!user) return unauthorizedFromRequest(req)
-  if (!await userHasPermission(user, "project-members:delete")) return forbidden()
+  const user = await requirePermission(req, "project-members:delete")
+  if (isAuthFailure(user)) return user
+  const accessError = await requireProjectAccess(user, id)
+  if (accessError) return accessError
 
   const project = await prisma.project.findUnique({ where: { id } })
   if (!project) return notFound("项目")

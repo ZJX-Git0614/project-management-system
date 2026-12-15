@@ -1,13 +1,12 @@
 import { NextRequest } from "next/server"
 import type { Prisma } from "@prisma/client"
 
-import { err, forbidden, notFound, ok, unauthorized, unauthorizedFromRequest } from "@/lib/api-utils"
-import { getUserFromRequest } from "@/lib/auth"
+import { err, notFound, ok } from "@/lib/api-utils"
 import { replaceGanttOwnerMember } from "@/lib/gantt-owner-service"
 import { prisma } from "@/lib/prisma"
 import { normalizeRoleNames, parseRoleNames } from "@/lib/role-assignments"
 import { syncRoleConfigPersonsFromAccounts } from "@/lib/role-persons"
-import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth"
+import { isAuthFailure, requirePermission } from "@/lib/server-auth"
 
 const getRoleImpact = async (roleName: string) => {
   const accounts = await prisma.userAccount.findMany({
@@ -103,8 +102,8 @@ export async function GET(
   { params }: { params: Promise<{ roleId: string }> },
 ) {
   const { roleId } = await params
-  const user = getUserFromRequest(req)
-  if (!user) return unauthorized()
+  const user = await requirePermission(req, "role-config:view")
+  if (isAuthFailure(user)) return user
 
   const config = await prisma.roleConfig.findUnique({ where: { id: roleId } })
   if (!config) return notFound("角色配置")
@@ -131,9 +130,8 @@ export async function PUT(
   { params }: { params: Promise<{ roleId: string }> },
 ) {
   const { roleId } = await params
-  const user = await getAuthenticatedUser(req)
-  if (!user) return unauthorizedFromRequest(req)
-  if (!await userHasPermission(user, "role-config:edit")) return forbidden()
+  const user = await requirePermission(req, "role-config:edit")
+  if (isAuthFailure(user)) return user
 
   const config = await prisma.roleConfig.findUnique({ where: { id: roleId } })
   if (!config) return notFound("角色配置")
@@ -228,9 +226,8 @@ export async function DELETE(
   { params }: { params: Promise<{ roleId: string }> },
 ) {
   const { roleId } = await params
-  const user = await getAuthenticatedUser(req)
-  if (!user) return unauthorizedFromRequest(req)
-  if (!await userHasPermission(user, "role-config:edit")) return forbidden()
+  const user = await requirePermission(req, "role-config:edit")
+  if (isAuthFailure(user)) return user
 
   const config = await prisma.roleConfig.findUnique({ where: { id: roleId } })
   if (!config) return notFound("角色配置")

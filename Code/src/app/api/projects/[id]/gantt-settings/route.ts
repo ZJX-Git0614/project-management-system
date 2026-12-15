@@ -9,6 +9,7 @@ import {
   type GanttCalendarMode,
 } from "@/lib/gantt-calendar";
 import { prisma } from "@/lib/prisma";
+import { requireProjectAccess } from "@/lib/project-access";
 import {
   materializeProjectGanttRelativeSchedule,
   refreshProjectGanttDerivedState,
@@ -23,6 +24,8 @@ export async function GET(
   const user = await getAuthenticatedUser(req);
   if (!user) return unauthorizedFromRequest(req);
   if (!await userHasPermission(user, "project-gantt:view")) return forbidden();
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
   const project = await prisma.project.findUnique({
     where: { id },
     select: { ganttCalendarMode: true, ganttHardFinishDate: true, startDate: true },
@@ -48,6 +51,8 @@ export async function PUT(
   const user = await getAuthenticatedUser(req);
   if (!user) return unauthorizedFromRequest(req);
   if (!await userHasPermission(user, "project-gantt:edit")) return forbidden();
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
   const mutableError = await ensureMutableProject(id);
   if (mutableError) return mutableError;
 

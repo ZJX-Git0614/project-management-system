@@ -1,10 +1,108 @@
+import { createHash } from "node:crypto";
+
 import { Prisma } from "@prisma/client";
 
-import { PROJECT_MODULES, type ProjectModule } from "@/lib/module-history";
+import {
+  MODULE_SNAPSHOT_CONFLICT_CODE,
+  MODULE_SNAPSHOT_CONFLICT_MESSAGE,
+  PROJECT_MODULES,
+  type ProjectModule,
+} from "@/lib/module-history";
+import { acquireProjectWriteLock, type ProjectLockNamespace } from "@/lib/pg-project-lock";
 import { prisma } from "@/lib/prisma";
 
 const SNAPSHOT_VERSION = 1;
 const SNAPSHOT_LIMIT = 110;
+const FINGERPRINT_LENGTH = 16;
+
+export { MODULE_SNAPSHOT_CONFLICT_CODE, MODULE_SNAPSHOT_CONFLICT_MESSAGE };
+
+/** 快照恢复时检测到模块数据已被他人修改，路由层需映射为 HTTP 409 + SNAPSHOT_CONFLICT。 */
+export class ModuleSnapshotConflictError extends Error {
+  readonly code = MODULE_SNAPSHOT_CONFLICT_CODE;
+  readonly status = 409;
+
+  constructor() {
+    super(MODULE_SNAPSHOT_CONFLICT_MESSAGE);
+    this.name = "ModuleSnapshotConflictError";
+  }
+}
+
+export const isModuleSnapshotConflictError = (error: unknown): error is ModuleSnapshotConflictError => (
+  error instanceof ModuleSnapshotConflictError
+  || (typeof error === "object"
+    && error !== null
+    && ((error as { code?: unknown }).code === MODULE_SNAPSHOT_CONFLICT_CODE
+      || (error as { message?: unknown }).message === MODULE_SNAPSHOT_CONFLICT_MESSAGE))
+);
+
+type ModuleHistoryDb = Prisma.TransactionClient | typeof prisma;
+
+type ModuleFingerprintRecord = {
+  id: string;
+  updatedAt?: Date | string | null;
+};
+
+/**
+ * 基于模块记录的 count + max(updatedAt) + id 排序摘要生成稳定 SHA-256 16 位短指纹。
+ * 记录顺序不影响结果；新增、删除、修改（updatedAt 或 id 变化）都会改变指纹。
+ */
+export const computeModuleFingerprintFromRecords = (records: readonly ModuleFingerprintRecord[]): string => {
+  const normalized = records.map((record) => ({
+    id: String(record.id),
+    updatedAt: record.updatedAt instanceof Date
+      ? record.updatedAt.toISOString()
+      : typeof record.updatedAt === "string"
+        ? record.updatedAt
+        : "",
+  })).sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  const maxUpdatedAt = normalized.reduce(
+    (latest, record) => (record.updatedAt > latest ? record.updatedAt : latest),
+    "",
+  );
+  const digestSource = JSON.stringify({
+    count: normalized.length,
+    maxUpdatedAt,
+    records: normalized.map((record) => `${record.id}@${record.updatedAt}`),
+  });
+  return createHash("sha256").update(digestSource).digest("hex").slice(0, FINGERPRINT_LENGTH);
+};
+
+/**
+ * 计算模块当前状态指纹；事务客户端与普通 prisma 客户端均可调用。
+ * 预算模块同时覆盖分类与预算明细两类记录，与快照 payload 保持一致。
+ */
+export const computeModuleStateFingerprint = async (
+  tx: ModuleHistoryDb,
+  projectId: string,
+  projectModule: ProjectModule,
+): Promise<string> => {
+  if (projectModule === "WEEKLY_ITEMS") {
+    const items = await tx.weeklyItem.findMany({
+      where: { projectId },
+      select: { id: true, updatedAt: true },
+    });
+    return computeModuleFingerprintFromRecords(items);
+  }
+  if (projectModule === "RISK_REGISTER") {
+    const risks = await tx.riskRegisterItem.findMany({
+      where: { projectId },
+      select: { id: true, updatedAt: true },
+    });
+    return computeModuleFingerprintFromRecords(risks);
+  }
+  const [categories, items] = await Promise.all([
+    tx.projectBudgetCategory.findMany({
+      where: { projectId },
+      select: { id: true, updatedAt: true },
+    }),
+    tx.projectBudgetItem.findMany({
+      where: { projectId },
+      select: { id: true, updatedAt: true },
+    }),
+  ]);
+  return computeModuleFingerprintFromRecords([...categories, ...items]);
+};
 
 type StoredRecord = Record<string, unknown> & {
   id: string;
@@ -37,6 +135,23 @@ interface ProjectBudgetSnapshot {
 }
 
 type ProjectModuleSnapshot = WeeklyItemsSnapshot | RiskRegisterSnapshot | ProjectBudgetSnapshot;
+
+/**
+ * 模块恢复事务需要与对应业务写接口共用同一把项目级写锁，才能真正串行化“快照后写入”。
+ * - 事项恢复会改写事项并同步风险关联表，因此同时持事项与风险两把锁（加锁顺序固定，避免死锁）；
+ * - 风险恢复只持风险锁；预算恢复与预算写接口共用预算锁。
+ */
+const restoreLockNamespaces = (module: ProjectModule): ProjectLockNamespace[] => {
+  if (module === "WEEKLY_ITEMS") return ["weekly-item", "risk-register"];
+  if (module === "RISK_REGISTER") return ["risk-register"];
+  return ["project-budget"];
+};
+
+const snapshotFingerprintRecords = (snapshot: ProjectModuleSnapshot): StoredRecord[] => {
+  if (snapshot.module === "WEEKLY_ITEMS") return snapshot.items;
+  if (snapshot.module === "RISK_REGISTER") return snapshot.risks;
+  return [...snapshot.categories, ...snapshot.items];
+};
 
 const isProjectModule = (value: string): value is ProjectModule => (
   PROJECT_MODULES.includes(value as ProjectModule)
@@ -142,6 +257,7 @@ export const captureProjectModuleHistorySnapshot = async (params: {
   if (!project) throw new Error("项目不存在");
 
   const payload = await capturePayload(params.projectId, params.module);
+  const stateFingerprint = computeModuleFingerprintFromRecords(snapshotFingerprintRecords(payload));
   const snapshot = await prisma.projectModuleHistorySnapshot.create({
     data: {
       projectId: params.projectId,
@@ -164,7 +280,7 @@ export const captureProjectModuleHistorySnapshot = async (params: {
     await prisma.projectModuleHistorySnapshot.deleteMany({ where: { id: { in: stale.map((item) => item.id) } } });
   }
 
-  return { snapshotId: snapshot.id, createdAt: snapshot.createdAt.toISOString() };
+  return { snapshotId: snapshot.id, createdAt: snapshot.createdAt.toISOString(), stateFingerprint };
 };
 
 const parseSnapshot = (raw: string, expectedModule: ProjectModule): ProjectModuleSnapshot => {
@@ -386,14 +502,29 @@ export const restoreProjectModuleHistorySnapshot = async (params: {
   snapshotId: string;
   operator: string;
   actionLabel: string;
+  expectedFingerprint?: string;
+  forceOverwrite?: boolean;
 }) => {
   const stored = await prisma.projectModuleHistorySnapshot.findFirst({
     where: { id: params.snapshotId, projectId: params.projectId, module: params.module },
   });
   if (!stored) throw new Error("操作历史快照不存在或已失效");
   const snapshot = parseSnapshot(stored.snapshotJson, params.module);
+  const expectedFingerprint = typeof params.expectedFingerprint === "string"
+    ? params.expectedFingerprint.trim()
+    : "";
+  const forceOverwrite = params.forceOverwrite === true;
 
   return prisma.$transaction(async (tx) => {
+    // P0.5：与事项/风险/预算业务写接口共用项目级事务咨询锁，恢复期间串行化写入。
+    for (const namespace of restoreLockNamespaces(params.module)) {
+      await acquireProjectWriteLock(tx, params.projectId, namespace);
+    }
+    // 乐观锁校验：在锁内读取当前真实状态，避免覆盖协作者或佳佳助手刚写入的数据。
+    const currentFingerprint = await computeModuleStateFingerprint(tx, params.projectId, params.module);
+    if (expectedFingerprint && !forceOverwrite && currentFingerprint !== expectedFingerprint) {
+      throw new ModuleSnapshotConflictError();
+    }
     const result = snapshot.module === "WEEKLY_ITEMS"
       ? await restoreWeeklyItems(tx, params.projectId, snapshot)
       : snapshot.module === "RISK_REGISTER"
@@ -409,6 +540,7 @@ export const restoreProjectModuleHistorySnapshot = async (params: {
         detail: params.actionLabel,
       },
     });
-    return { message: params.actionLabel, ...result };
+    const stateFingerprint = await computeModuleStateFingerprint(tx, params.projectId, params.module);
+    return { message: params.actionLabel, ...result, stateFingerprint };
   });
 };

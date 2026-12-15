@@ -1,10 +1,10 @@
 import { NextRequest } from "next/server";
 
-import { getUserFromRequest } from "@/lib/auth";
-import { ensureMutableProject, err, forbidden, notFound, ok, unauthorized, unauthorizedFromRequest } from "@/lib/api-utils";
+import { ensureMutableProject, err, forbidden, notFound, ok, unauthorizedFromRequest } from "@/lib/api-utils";
 import { calculateEarnedValue } from "@/lib/earned-value";
 import { getOrderedGanttTasks, serializeGanttTaskList } from "@/lib/gantt-task-service";
 import { prisma } from "@/lib/prisma";
+import { requireProjectAccess } from "@/lib/project-access";
 import { manpowerHourlyCost, projectBudgetItemPlannedCost } from "@/lib/project-budget-cost";
 import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth";
 
@@ -12,8 +12,11 @@ const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 
 export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const user = getUserFromRequest(req);
-  if (!user) return unauthorized();
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedFromRequest(req);
+  if (!(await userHasPermission(user, "earned-value:view"))) return forbidden();
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
   const project = await prisma.project.findUnique({ where: { id }, select: { id: true, amountWan: true } });
   if (!project) return notFound("项目");
 
@@ -112,6 +115,8 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
   const user = await getAuthenticatedUser(req);
   if (!user) return unauthorizedFromRequest(req);
   if (!await userHasPermission(user, "earned-value:edit")) return forbidden();
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
   const mutableError = await ensureMutableProject(id);
   if (mutableError) return mutableError;
 
@@ -139,7 +144,7 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
 
   await prisma.$transaction([
     ...entries.map((entry) => prisma.projectGanttTask.update({
-      where: { id: entry.taskId },
+      where: { id: entry.taskId, projectId: id },
       data: {
         budgetAtCompletion: entry.budgetAtCompletion,
         actualCost: entry.actualCost,

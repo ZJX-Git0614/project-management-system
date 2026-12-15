@@ -1,8 +1,10 @@
 import { NextRequest } from "next/server";
 
 import { prisma } from "@/lib/prisma";
-import { getUserFromRequest } from "@/lib/auth";
-import { ensureMutableProject, err, notFound, ok, unauthorized } from "@/lib/api-utils";
+import { ensureMutableProject, err, notFound, ok } from "@/lib/api-utils";
+import { acquireProjectWriteLock } from "@/lib/pg-project-lock";
+import { requireProjectAccess } from "@/lib/project-access";
+import { isAuthFailure, requirePermission } from "@/lib/server-auth";
 import { BudgetCategoryKind } from "@/domain/enums";
 
 const VALID_KINDS = new Set<string>(Object.values(BudgetCategoryKind));
@@ -33,8 +35,10 @@ export async function PUT(
   { params }: { params: Promise<{ id: string; catId: string }> },
 ) {
   const { id, catId } = await params;
-  const user = getUserFromRequest(req);
-  if (!user) return unauthorized();
+  const user = await requirePermission(req, "project-budget:category-manage");
+  if (isAuthFailure(user)) return user;
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
 
   const mutableError = await ensureMutableProject(id);
   if (mutableError) return mutableError;
@@ -52,20 +56,23 @@ export async function PUT(
   if (!VALID_KINDS.has(kind)) return err("分类类型不合法");
 
   try {
-    const category = await prisma.projectBudgetCategory.update({
-      where: { id: catId },
-      data: { name, kind, description, sortOrder },
-    });
-
-    await prisma.operationHistory.create({
-      data: {
-        projectId: id,
-        entityType: "PROJECT_BUDGET_CATEGORY",
-        entityId: category.id,
-        actionType: "UPDATE",
-        operator: user.displayName,
-        detail: `更新预算分类「${name}」`,
-      },
+    const category = await prisma.$transaction(async (tx) => {
+      await acquireProjectWriteLock(tx, id, "project-budget");
+      const updated = await tx.projectBudgetCategory.update({
+        where: { id: catId },
+        data: { name, kind, description, sortOrder },
+      });
+      await tx.operationHistory.create({
+        data: {
+          projectId: id,
+          entityType: "PROJECT_BUDGET_CATEGORY",
+          entityId: updated.id,
+          actionType: "UPDATE",
+          operator: user.displayName,
+          detail: `更新预算分类「${name}」`,
+        },
+      });
+      return updated;
     });
 
     return ok(serialize(category));
@@ -83,8 +90,10 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string; catId: string }> },
 ) {
   const { id, catId } = await params;
-  const user = getUserFromRequest(req);
-  if (!user) return unauthorized();
+  const user = await requirePermission(req, "project-budget:category-manage");
+  if (isAuthFailure(user)) return user;
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
 
   const mutableError = await ensureMutableProject(id);
   if (mutableError) return mutableError;
@@ -97,17 +106,19 @@ export async function DELETE(
     return err(`分类「${existing.name}」下还有 ${itemCount} 条预算条目，请先清理`);
   }
 
-  await prisma.projectBudgetCategory.delete({ where: { id: catId } });
-
-  await prisma.operationHistory.create({
-    data: {
-      projectId: id,
-      entityType: "PROJECT_BUDGET_CATEGORY",
-      entityId: catId,
-      actionType: "DELETE",
-      operator: user.displayName,
-      detail: `删除预算分类「${existing.name}」`,
-    },
+  await prisma.$transaction(async (tx) => {
+    await acquireProjectWriteLock(tx, id, "project-budget");
+    await tx.projectBudgetCategory.delete({ where: { id: catId } });
+    await tx.operationHistory.create({
+      data: {
+        projectId: id,
+        entityType: "PROJECT_BUDGET_CATEGORY",
+        entityId: catId,
+        actionType: "DELETE",
+        operator: user.displayName,
+        detail: `删除预算分类「${existing.name}」`,
+      },
+    });
   });
 
   return ok({ id: catId });

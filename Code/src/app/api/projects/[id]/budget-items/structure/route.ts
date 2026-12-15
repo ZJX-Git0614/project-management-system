@@ -2,8 +2,10 @@ import { NextRequest } from "next/server";
 
 import { ensureMutableProject, err, notFound, ok } from "@/lib/api-utils";
 import { normalizeStructureCount, placeRowsAroundAnchor, type FlatRowPosition } from "@/lib/flat-row-structure";
+import { acquireProjectWriteLock } from "@/lib/pg-project-lock";
 import { prisma } from "@/lib/prisma";
-import { requireUser, userHasPermission } from "@/lib/server-auth";
+import { requireProjectAccess } from "@/lib/project-access";
+import { isAuthFailure, requireUser, userHasPermission } from "@/lib/server-auth";
 
 type StructureOperation = "INSERT" | "COPY" | "MOVE";
 
@@ -20,7 +22,9 @@ export async function POST(
 ) {
   const { id: projectId } = await params;
   const user = await requireUser(req);
-  if ("status" in user) return user;
+  if (isAuthFailure(user)) return user;
+  const accessError = await requireProjectAccess(user, projectId);
+  if (accessError) return accessError;
 
   const project = await prisma.project.findUnique({ where: { id: projectId } });
   if (!project) return notFound("项目");
@@ -44,6 +48,8 @@ export async function POST(
 
   try {
     const result = await prisma.$transaction(async (tx) => {
+      // P0.5：与模块快照恢复共用预算项目级写锁，避免恢复事务覆盖并发写入。
+      await acquireProjectWriteLock(tx, projectId, "project-budget");
       const anchor = await tx.projectBudgetItem.findFirst({
         where: { id: anchorItemId, projectId },
         include: { category: true },

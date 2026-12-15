@@ -1,6 +1,6 @@
-import { NextRequest } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 
-import { getUserFromRequest, type JwtPayload } from "@/lib/auth";
+import { getUserFromRequest, isTokenRevokedByPasswordChange, type JwtPayload } from "@/lib/auth";
 import { forbidden, unauthorizedFromRequest } from "@/lib/api-utils";
 import {
   ADMIN_ROLE_NAME,
@@ -31,9 +31,17 @@ export async function getAuthenticatedUser(req: NextRequest): Promise<Authentica
   if (!tokenUser) return null;
   const account = await prisma.userAccount.findUnique({
     where: { id: tokenUser.userId },
-    select: { enabled: true, displayName: true, assignedRoleNames: true, assistantAccessMode: true },
+    select: {
+      enabled: true,
+      displayName: true,
+      assignedRoleNames: true,
+      assistantAccessMode: true,
+      passwordUpdatedAt: true,
+    },
   });
   if (!account?.enabled) return null;
+  // 改密后旧 Token 立即失效：签发时间早于 passwordUpdatedAt 的 Token 一律拒绝
+  if (isTokenRevokedByPasswordChange(tokenUser, account.passwordUpdatedAt)) return null;
   return {
     ...tokenUser,
     displayName: account.displayName,
@@ -65,4 +73,25 @@ export async function requireSystemAdmin(req: NextRequest) {
   const user = await getAuthenticatedUser(req);
   if (!user) return unauthorizedFromRequest(req);
   return user.assignedRoleNames.includes(ADMIN_ROLE_NAME) ? user : forbidden();
+}
+
+export function isAuthFailure(value: AuthenticatedUser | NextResponse): value is NextResponse {
+  return value instanceof NextResponse;
+}
+
+/**
+ * 通用权限守卫：要求登录且命中任一权限键（管理员直接放行）。
+ * 返回 AuthenticatedUser 时表示通过；返回 NextResponse 时直接作为响应返回。
+ */
+export async function requirePermission(
+  req: NextRequest,
+  permissionKey: string | string[],
+): Promise<AuthenticatedUser | NextResponse> {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedFromRequest(req);
+  const keys = Array.isArray(permissionKey) ? permissionKey : [permissionKey];
+  for (const key of keys) {
+    if (await userHasPermission(user, key)) return user;
+  }
+  return forbidden();
 }

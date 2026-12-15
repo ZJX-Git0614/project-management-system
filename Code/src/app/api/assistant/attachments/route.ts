@@ -10,9 +10,9 @@ import {
   extractAssistantDocument,
   MAX_ASSISTANT_ATTACHMENT_BYTES,
 } from "@/lib/assistant-document-processing";
-import { hasAssistantProjectAccess } from "@/lib/assistant-project-access";
-import { err, ok } from "@/lib/api-utils";
+import { err, forbidden, ok } from "@/lib/api-utils";
 import { prisma } from "@/lib/prisma";
+import { hasProjectAccess } from "@/lib/project-access";
 import { requireUser } from "@/lib/server-auth";
 import { buildStoredDocumentName, getProjectDocumentPath } from "@/lib/project-document-storage";
 
@@ -27,7 +27,7 @@ export async function POST(req: NextRequest) {
   const scope = String(formData.get("scope") || "CHAT").toUpperCase() === "PROJECT" ? "PROJECT" : "CHAT";
   const file = formData.get("file");
   if (!projectId) return err("请先选择项目");
-  if (!(await hasAssistantProjectAccess(user, projectId))) return err("无权访问当前项目", 403);
+  if (!(await hasProjectAccess(user, projectId))) return forbidden();
   if (!(file instanceof File) || !file.name.trim()) return err("请选择要分析的文件");
   if (file.size <= 0) return err("附件为空");
   if (file.size > MAX_ASSISTANT_ATTACHMENT_BYTES) return err("助手附件不能超过 20 MB");

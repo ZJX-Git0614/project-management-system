@@ -1,14 +1,41 @@
 import { NextRequest } from "next/server"
 import { prisma } from "@/lib/prisma"
-import { getUserFromRequest, hashPassword } from "@/lib/auth"
-import { err, forbidden, ok, unauthorized, unauthorizedFromRequest } from "@/lib/api-utils"
+import { hashPassword } from "@/lib/auth"
+import { err, forbidden, ok } from "@/lib/api-utils"
+import { ADMIN_ROLE_NAME } from "@/lib/permissions"
 import { syncRoleConfigPersonsFromAccounts } from "@/lib/role-persons"
 import { normalizeRoleNames, parseRoleNames } from "@/lib/role-assignments"
-import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth"
+import { isAuthFailure, requirePermission, userHasPermission } from "@/lib/server-auth"
 
 export async function GET(req: NextRequest) {
-  const user = getUserFromRequest(req)
-  if (!user) return unauthorized()
+  const user = await requirePermission(req, ["account-management:view", "project-members:create"])
+  if (isAuthFailure(user)) return user
+
+  const canViewAccounts = user.assignedRoleNames.includes(ADMIN_ROLE_NAME)
+    || await userHasPermission(user, "account-management:view")
+
+  // 仅具备项目成员维护权限的用户只返回启用账号的最小选人字段，避免账号/角色信息被枚举
+  if (!canViewAccounts) {
+    const [enabledAccounts, roleConfigs] = await Promise.all([
+      prisma.userAccount.findMany({
+        where: { enabled: true },
+        orderBy: { createdAt: "asc" },
+        select: { id: true, username: true, displayName: true, assignedRoleNames: true },
+      }),
+      prisma.roleConfig.findMany({ select: { roleName: true } }),
+    ])
+    const validRoleNames = new Set(roleConfigs.map((role) => role.roleName))
+    return ok(
+      enabledAccounts.map((account) => ({
+        id: account.id,
+        username: account.username,
+        displayName: account.displayName,
+        // 前端选人组件按 enabled 过滤候选人；此处仅返回启用账号，故恒为 true
+        enabled: true,
+        assignedRoleNames: parseRoleNames(account.assignedRoleNames).filter((roleName) => validRoleNames.has(roleName)),
+      }))
+    )
+  }
 
   const [accounts, roleConfigs] = await Promise.all([
     prisma.userAccount.findMany({
@@ -56,9 +83,8 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const authUser = await getAuthenticatedUser(req)
-  if (!authUser) return unauthorizedFromRequest(req)
-  if (!await userHasPermission(authUser, "account-management:edit")) return forbidden()
+  const authUser = await requirePermission(req, "account-management:edit")
+  if (isAuthFailure(authUser)) return authUser
 
   const body = await req.json()
   if (!body.username || !body.password) return err("用户名和密码不能为空")
@@ -70,6 +96,10 @@ export async function POST(req: NextRequest) {
   if (existing) return err("用户名已存在")
 
   const assignedRoleNames = normalizeRoleNames(body.assignedRoleNames)
+  // 创建管理员账号属于超管专属操作，防止仅有账号编辑权限的用户越权创建超管
+  if (assignedRoleNames.includes(ADMIN_ROLE_NAME) && !authUser.assignedRoleNames.includes(ADMIN_ROLE_NAME)) {
+    return forbidden()
+  }
   const validRoleCount = await prisma.roleConfig.count({
     where: { roleName: { in: assignedRoleNames } },
   })

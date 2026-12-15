@@ -1,7 +1,8 @@
 import { NextRequest } from "next/server"
 import { prisma } from "@/lib/prisma"
-import { getUserFromRequest } from "@/lib/auth"
-import { ok, err, unauthorized, notFound } from "@/lib/api-utils"
+import { ok, err, ensureMutableProject, notFound } from "@/lib/api-utils"
+import { acquireProjectWriteLock } from "@/lib/pg-project-lock"
+import { requireProjectAccess } from "@/lib/project-access"
 import {
   findProjectMatters,
   relationIdsFromBody,
@@ -10,6 +11,7 @@ import {
   serializeRisk,
 } from "@/lib/project-associations"
 import { nextRiskCode, renumberRiskCodes } from "@/lib/risk-register-codes"
+import { isAuthFailure, requirePermission } from "@/lib/server-auth"
 
 // GET /api/projects/[id]/risk-register
 export async function GET(
@@ -17,8 +19,10 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params
-  const user = getUserFromRequest(req)
-  if (!user) return unauthorized()
+  const user = await requirePermission(req, "risk-register:view")
+  if (isAuthFailure(user)) return user
+  const accessError = await requireProjectAccess(user, id)
+  if (accessError) return accessError
 
   const project = await prisma.project.findUnique({ where: { id } })
   if (!project) return notFound("项目")
@@ -29,12 +33,8 @@ export async function GET(
     include: RISK_RELATION_INCLUDE,
   })
 
-  const normalized = renumberRiskCodes(items)
-  await Promise.all(normalized
-    .filter((item, index) => item.riskCode !== items[index].riskCode)
-    .map((item) => prisma.riskRegisterItem.update({ where: { id: item.id }, data: { riskCode: item.riskCode } })))
-
-  return ok(normalized.map(serializeRisk))
+  // GET 必须保持纯只读：编号维护只在写事务内进行，避免读取触发写库与并发竞态。
+  return ok(items.map(serializeRisk))
 }
 
 // POST /api/projects/[id]/risk-register
@@ -43,17 +43,20 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params
-  const user = getUserFromRequest(req)
-  if (!user) return unauthorized()
+  const user = await requirePermission(req, "risk-register:create")
+  if (isAuthFailure(user)) return user
+  const accessError = await requireProjectAccess(user, id)
+  if (accessError) return accessError
 
-  const project = await prisma.project.findUnique({ where: { id } })
-  if (!project) return notFound("项目")
+  const mutableError = await ensureMutableProject(id)
+  if (mutableError) return mutableError
 
   const body = await req.json()
   if (!body.riskName?.trim()) return err("风险名称不能为空")
   const weeklyItemIds = relationIdsFromBody(body, "weeklyItemIds", "weeklyItemId") ?? []
   try {
     const item = await prisma.$transaction(async (tx) => {
+      await acquireProjectWriteLock(tx, id, "risk-register")
       const matters = await findProjectMatters(tx, id, weeklyItemIds)
       const lastItem = await tx.riskRegisterItem.findFirst({
         where: { projectId: id },

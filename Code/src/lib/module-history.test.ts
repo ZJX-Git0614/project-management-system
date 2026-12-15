@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import {
   emptyModuleHistoryState,
+  isModuleSnapshotConflictError,
   parseModuleHistoryState,
   pushModuleHistoryEntry,
+  updateModuleHistoryFingerprintsAfterRestore,
   type ModuleHistoryEntry,
 } from "@/lib/module-history";
 
@@ -43,5 +45,56 @@ describe("module history", () => {
       cursor: 20,
     }))).toEqual({ entries: [entry(1)], cursor: 0 });
     expect(parseModuleHistoryState("not json")).toEqual(emptyModuleHistoryState());
+  });
+
+  it("keeps optional fingerprints for new entries and stays compatible with old entries", () => {
+    const fingerprinted: ModuleHistoryEntry = {
+      ...entry(1),
+      beforeFingerprint: "before-fp-1",
+      afterFingerprint: "after-fp-1",
+    };
+    const parsed = parseModuleHistoryState(JSON.stringify({
+      entries: [
+        fingerprinted,
+        entry(2),
+        { ...entry(3), beforeFingerprint: "", afterFingerprint: 123 },
+      ],
+      cursor: 2,
+    }));
+
+    expect(parsed.entries[0]).toEqual(fingerprinted);
+    // 旧条目缺指纹仍可解析
+    expect(parsed.entries[1]).toEqual(entry(2));
+    // 非法指纹类型/空串被忽略，不污染撤销栈
+    expect(parsed.entries[2]).toEqual(entry(3));
+    expect(parsed.cursor).toBe(2);
+  });
+
+  it("updates restored entry fingerprints and keeps neighbouring entries consistent", () => {
+    const entries: ModuleHistoryEntry[] = [
+      { ...entry(1), beforeFingerprint: "before-1", afterFingerprint: "after-1" },
+      { ...entry(2), beforeFingerprint: "before-2", afterFingerprint: "after-2" },
+    ];
+
+    const afterUndo = updateModuleHistoryFingerprintsAfterRestore(entries, 1, "UNDO", "state-after-undo");
+    expect(afterUndo[1]).toMatchObject({ beforeFingerprint: "state-after-undo", afterFingerprint: "after-2" });
+    expect(afterUndo[0]).toMatchObject({ beforeFingerprint: "before-1", afterFingerprint: "state-after-undo" });
+
+    const afterRedo = updateModuleHistoryFingerprintsAfterRestore(entries, 0, "REDO", "state-after-redo");
+    expect(afterRedo[0]).toMatchObject({ beforeFingerprint: "before-1", afterFingerprint: "state-after-redo" });
+    expect(afterRedo[1]).toMatchObject({ beforeFingerprint: "state-after-redo", afterFingerprint: "after-2" });
+
+    // 旧服务端未返回指纹时不改动条目
+    expect(updateModuleHistoryFingerprintsAfterRestore(entries, 0, "UNDO", undefined)).toBe(entries);
+    expect(updateModuleHistoryFingerprintsAfterRestore(entries, 99, "UNDO", "fp")).toBe(entries);
+  });
+
+  it("recognizes SNAPSHOT_CONFLICT errors from status or code", () => {
+    expect(isModuleSnapshotConflictError({ status: 409 })).toBe(true);
+    expect(isModuleSnapshotConflictError({ code: "SNAPSHOT_CONFLICT" })).toBe(true);
+    expect(isModuleSnapshotConflictError(Object.assign(new Error("conflict"), { status: 409 }))).toBe(true);
+    expect(isModuleSnapshotConflictError({ status: 400 })).toBe(false);
+    expect(isModuleSnapshotConflictError(new Error("boom"))).toBe(false);
+    expect(isModuleSnapshotConflictError(null)).toBe(false);
   });
 });

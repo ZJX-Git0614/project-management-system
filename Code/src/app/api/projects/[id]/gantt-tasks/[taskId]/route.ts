@@ -3,6 +3,7 @@ import { NextRequest } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { ensureMutableProject, err, notFound, ok } from "@/lib/api-utils";
 import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth";
+import { requireProjectAccess } from "@/lib/project-access";
 import {
   getGanttPlanMutationBlockReasonForActor,
   hasGanttTaskPlanningMutation,
@@ -53,6 +54,8 @@ export async function PUT(
   const user = await getAuthenticatedUser(req);
   if (!user) return err("未登录", 401);
   if (!(await userHasPermission(user, "project-gantt:edit"))) return err("权限不足", 403);
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
 
   const mutableError = await ensureMutableProject(id);
   if (mutableError) return mutableError;
@@ -323,7 +326,7 @@ export async function PUT(
       };
 
       const updated = await tx.projectGanttTask.update({
-        where: { id: taskId },
+        where: { id: taskId, projectId: id },
         data: baseData,
       });
 
@@ -342,7 +345,7 @@ export async function PUT(
         const previousCategoryById = new Map(projectTasks.map((item) => [item.id, item.taskCategory]));
         const categoryUpdates = synchronized.filter((item) => previousCategoryById.get(item.id) !== item.taskCategory);
         await Promise.all(categoryUpdates.map((item) => tx.projectGanttTask.update({
-          where: { id: item.id },
+          where: { id: item.id, projectId: id },
           data: { taskCategory: item.taskCategory },
         })));
       }
@@ -468,6 +471,8 @@ export async function DELETE(
   const user = await getAuthenticatedUser(req);
   if (!user) return err("未登录", 401);
   if (!(await userHasPermission(user, "project-gantt:delete"))) return err("权限不足", 403);
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
 
   const mutableError = await ensureMutableProject(id);
   if (mutableError) return mutableError;

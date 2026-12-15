@@ -1,9 +1,8 @@
 import { NextRequest } from "next/server"
 import { prisma } from "@/lib/prisma"
-import { getUserFromRequest } from "@/lib/auth"
-import { err, forbidden, ok, unauthorized, unauthorizedFromRequest } from "@/lib/api-utils"
+import { err, ok } from "@/lib/api-utils"
 import { buildPersonsByRoleFromAccounts } from "@/lib/role-persons"
-import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth"
+import { isAuthFailure, requirePermission } from "@/lib/server-auth"
 
 const parsePersons = (value: string) => {
   try {
@@ -16,8 +15,8 @@ const parsePersons = (value: string) => {
 
 // GET /api/role-config
 export async function GET(req: NextRequest) {
-  const user = getUserFromRequest(req)
-  if (!user) return unauthorized()
+  const user = await requirePermission(req, ["role-config:view", "project-members:view", "project-members:create"])
+  if (isAuthFailure(user)) return user
 
   const configs = await prisma.roleConfig.findMany({
     orderBy: { createdAt: "asc" },
@@ -40,9 +39,8 @@ export async function GET(req: NextRequest) {
 
 // POST /api/role-config
 export async function POST(req: NextRequest) {
-  const user = await getAuthenticatedUser(req)
-  if (!user) return unauthorizedFromRequest(req)
-  if (!await userHasPermission(user, "role-config:edit")) return forbidden()
+  const user = await requirePermission(req, "role-config:edit")
+  if (isAuthFailure(user)) return user
 
   const body = await req.json()
   if (body.systemPreset !== undefined) return err("系统预置标记不可修改", 403)

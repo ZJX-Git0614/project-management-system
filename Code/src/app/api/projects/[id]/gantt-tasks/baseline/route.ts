@@ -12,6 +12,7 @@ import {
 } from "@/lib/gantt-baseline-service";
 import { refreshProjectGanttDerivedState } from "@/lib/gantt-task-service";
 import { prisma } from "@/lib/prisma";
+import { requireProjectAccess } from "@/lib/project-access";
 import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth";
 
 const canManageProjectBaseline = async (projectId: string, user: NonNullable<Awaited<ReturnType<typeof getAuthenticatedUser>>>) => (
@@ -46,6 +47,8 @@ export async function GET(
   if (!await userHasPermission(user, "project-gantt:view")) return forbidden();
 
   const { id } = await params;
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
   try {
     const overview = await getProjectGanttBaselineOverview(id);
     const permissions = await getBaselinePermissionsForUser(id, user, overview.project);
@@ -82,6 +85,8 @@ export async function POST(
 
   if (action === "REQUEST_APPROVAL") {
     if (!await userHasPermission(user, "project-gantt:baseline-request")) return forbidden();
+    const accessError = await requireProjectAccess(user, id);
+    if (accessError) return accessError;
     try {
       await refreshProjectGanttDerivedState(id);
       const overview = await getProjectGanttBaselineOverview(id);
@@ -110,6 +115,8 @@ export async function POST(
 
   if (action === "VALIDATE") {
     if (!await userHasPermission(user, "project-gantt:view")) return forbidden();
+    const accessError = await requireProjectAccess(user, id);
+    if (accessError) return accessError;
     try {
       await refreshProjectGanttDerivedState(id);
       const overview = await getProjectGanttBaselineOverview(id);
@@ -126,8 +133,7 @@ export async function POST(
 
   if (action === "BEGIN_CHANGE") {
     try {
-      const overview = await getProjectGanttBaselineOverview(id);
-      const permissions = await getBaselinePermissionsForUser(id, user, overview.project);
+      const permissions = await getBaselinePermissionsForUser(id, user, project);
       if (!permissions.canPrepareDraft) {
         return err(
           project.ganttBaselineVersion > 0
@@ -136,6 +142,8 @@ export async function POST(
           403,
         );
       }
+      const accessError = await requireProjectAccess(user, id);
+      if (accessError) return accessError;
       const result = await beginProjectGanttBaselineDraft({
         projectId: id,
         actor: { userId: user.userId, displayName: user.displayName },
@@ -155,12 +163,14 @@ export async function POST(
   }
 
   if (action === "PUBLISH") {
-    if (project.ganttBaselineState === "PUBLISHED") {
-      return err("当前基线已发布，请先创建变更基线草案后再发布新版本", 409);
-    }
     try {
       const permissions = await getBaselinePermissionsForUser(id, user, project);
       if (!permissions.canPublish) return err("发布或变更 WBS 基线需要项目经理具备“发布或变更 WBS 基线”权限。", 403);
+      const accessError = await requireProjectAccess(user, id);
+      if (accessError) return accessError;
+      if (project.ganttBaselineState === "PUBLISHED") {
+        return err("当前基线已发布，请先创建变更基线草案后再发布新版本", 409);
+      }
       await refreshProjectGanttDerivedState(id);
       const result = await publishProjectGanttBaseline({
         projectId: id,
@@ -181,5 +191,7 @@ export async function POST(
     }
   }
 
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
   return err("不支持的 WBS 基线操作");
 }

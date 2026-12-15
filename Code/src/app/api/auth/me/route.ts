@@ -1,11 +1,12 @@
 import { NextRequest } from "next/server"
 import { prisma } from "@/lib/prisma"
-import { getUserFromRequest, hashPassword, signToken, verifyPassword } from "@/lib/auth"
+import { hashPassword, signToken, verifyPassword } from "@/lib/auth"
 import { ok, err, unauthorized } from "@/lib/api-utils"
+import { isAuthFailure, requireUser } from "@/lib/server-auth"
 
 export async function GET(req: NextRequest) {
-  const user = getUserFromRequest(req)
-  if (!user) return unauthorized()
+  const user = await requireUser(req)
+  if (isAuthFailure(user)) return user
 
   const dbUser = await prisma.userAccount.findUnique({
     where: { id: user.userId },
@@ -22,8 +23,8 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PUT(req: NextRequest) {
-  const authUser = getUserFromRequest(req)
-  if (!authUser) return unauthorized()
+  const authUser = await requireUser(req)
+  if (isAuthFailure(authUser)) return authUser
 
   const body = await req.json()
 
@@ -45,12 +46,14 @@ export async function PUT(req: NextRequest) {
       }
     }
 
+    const passwordUpdatedAt = new Date()
     const updated = await prisma.userAccount.update({
       where: { id: authUser.userId },
       data: {
         passwordHash: hashPassword(body.newPassword),
         passwordResetRequired: false,
-        passwordUpdatedAt: new Date(),
+        // 写入改密时间后，此前签发的旧 Token 立即失效；下方新签发 Token 依靠 2 秒容差通过校验
+        passwordUpdatedAt,
       },
       select: {
         id: true,

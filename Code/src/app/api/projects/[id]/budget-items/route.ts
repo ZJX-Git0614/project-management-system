@@ -1,8 +1,10 @@
 import { NextRequest } from "next/server";
 
 import { prisma } from "@/lib/prisma";
-import { getUserFromRequest } from "@/lib/auth";
-import { ensureMutableProject, err, notFound, ok, unauthorized } from "@/lib/api-utils";
+import { ensureMutableProject, err, notFound, ok } from "@/lib/api-utils";
+import { acquireProjectWriteLock } from "@/lib/pg-project-lock";
+import { requireProjectAccess } from "@/lib/project-access";
+import { isAuthFailure, requirePermission } from "@/lib/server-auth";
 
 const serialize = (item: {
   id: string;
@@ -54,8 +56,10 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const { id } = await params;
-  const user = getUserFromRequest(req);
-  if (!user) return unauthorized();
+  const user = await requirePermission(req, "project-budget:view");
+  if (isAuthFailure(user)) return user;
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
 
   const project = await prisma.project.findUnique({ where: { id } });
   if (!project) return notFound("项目");
@@ -90,8 +94,10 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const { id } = await params;
-  const user = getUserFromRequest(req);
-  if (!user) return unauthorized();
+  const user = await requirePermission(req, "project-budget:create");
+  if (isAuthFailure(user)) return user;
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
 
   const mutableError = await ensureMutableProject(id);
   if (mutableError) return mutableError;
@@ -106,19 +112,23 @@ export async function POST(
   const data = buildItemData(category.kind, body);
   if ("error" in data) return err(data.error);
 
-  const item = await prisma.projectBudgetItem.create({
-    data: { projectId: id, categoryId, ...data.fields },
-  });
-
-  await prisma.operationHistory.create({
-    data: {
-      projectId: id,
-      entityType: "PROJECT_BUDGET_ITEM",
-      entityId: item.id,
-      actionType: "CREATE",
-      operator: user.displayName,
-      detail: `新增预算条目（${category.name} / ${summarizeItem(category.kind, data.fields)}）`,
-    },
+  // P0.5：与模块快照恢复共用预算项目级写锁，避免恢复事务覆盖并发写入。
+  const item = await prisma.$transaction(async (tx) => {
+    await acquireProjectWriteLock(tx, id, "project-budget");
+    const created = await tx.projectBudgetItem.create({
+      data: { projectId: id, categoryId, ...data.fields },
+    });
+    await tx.operationHistory.create({
+      data: {
+        projectId: id,
+        entityType: "PROJECT_BUDGET_ITEM",
+        entityId: created.id,
+        actionType: "CREATE",
+        operator: user.displayName,
+        detail: `新增预算条目（${category.name} / ${summarizeItem(category.kind, data.fields)}）`,
+      },
+    });
+    return created;
   });
 
   return ok(serialize(item), 201);

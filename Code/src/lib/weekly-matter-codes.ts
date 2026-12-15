@@ -1,3 +1,5 @@
+import type { Prisma } from "@prisma/client";
+
 export type WeeklyMatterCodeSource = {
   id: string;
   matterCode: string;
@@ -91,4 +93,46 @@ export const renumberWeeklyMatterCodesByProject = <T extends ProjectWeeklyMatter
   });
 
   return items.map((item) => ({ ...item, matterCode: codeById.get(item.id)! }));
+};
+
+export type RenumberedWeeklyItem = {
+  id: string;
+  matterCode: string;
+  sortOrder: number;
+};
+
+/**
+ * 写侧事务辅助：对指定项目全量事项按 (sortOrder ASC, createdAt ASC, id ASC) 重新编号。
+ *
+ * 只能在已持有项目写锁（acquireProjectWriteLock）的写事务末尾调用；
+ * GET 等只读接口严禁调用，避免读请求产生写库副作用。
+ * 仅更新 matterCode / sortOrder 实际发生变化的记录，正常项目不会被改写。
+ */
+export const renumberProjectWeeklyItemsInTx = async (
+  tx: Prisma.TransactionClient,
+  projectId: string,
+): Promise<RenumberedWeeklyItem[]> => {
+  const items = await tx.weeklyItem.findMany({
+    where: { projectId },
+    orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }, { id: "asc" }],
+    select: { id: true, matterCode: true, sortOrder: true, createdAt: true },
+  });
+
+  const normalized = items.map((item, index) => ({
+    id: item.id,
+    matterCode: formatMatterCode(index + 1),
+    sortOrder: index + 1,
+    previousMatterCode: item.matterCode,
+    previousSortOrder: item.sortOrder,
+  }));
+
+  for (const item of normalized) {
+    if (item.matterCode === item.previousMatterCode && item.sortOrder === item.previousSortOrder) continue;
+    await tx.weeklyItem.update({
+      where: { id: item.id },
+      data: { matterCode: item.matterCode, sortOrder: item.sortOrder },
+    });
+  }
+
+  return normalized.map(({ id, matterCode, sortOrder }) => ({ id, matterCode, sortOrder }));
 };

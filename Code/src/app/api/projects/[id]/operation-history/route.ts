@@ -1,7 +1,8 @@
 import { NextRequest } from "next/server"
 import { prisma } from "@/lib/prisma"
-import { getUserFromRequest } from "@/lib/auth"
-import { ok, unauthorized, notFound } from "@/lib/api-utils"
+import { ok, notFound } from "@/lib/api-utils"
+import { requireProjectAccess } from "@/lib/project-access"
+import { isAuthFailure, requirePermission } from "@/lib/server-auth"
 
 // GET /api/projects/[id]/operation-history
 export async function GET(
@@ -9,8 +10,10 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params
-  const user = getUserFromRequest(req)
-  if (!user) return unauthorized()
+  const user = await requirePermission(req, "project-info:view")
+  if (isAuthFailure(user)) return user
+  const accessError = await requireProjectAccess(user, id)
+  if (accessError) return accessError
 
   const project = await prisma.project.findUnique({ where: { id } })
   if (!project) return notFound("项目")

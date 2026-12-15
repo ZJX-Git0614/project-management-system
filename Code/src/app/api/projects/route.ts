@@ -1,6 +1,9 @@
 import { NextRequest } from "next/server"
+import type { Prisma } from "@prisma/client"
 import { prisma } from "@/lib/prisma"
 import { ok, err, forbidden, unauthorizedFromRequest } from "@/lib/api-utils"
+import { ADMIN_ROLE_NAME } from "@/lib/permissions"
+import { accessibleProjectWhere } from "@/lib/project-access"
 import { resolveProjectMemberAccount } from "@/lib/project-member-accounts"
 import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth"
 
@@ -12,8 +15,13 @@ export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url)
   const status = searchParams.get("status")
 
-  const where: Record<string, unknown> = {}
+  // 项目列表与项目内成员身份绑定，非管理员不允许看到未参与的项目
+  const where: Prisma.ProjectWhereInput = { ...accessibleProjectWhere(user) }
   if (status) where.status = status
+
+  // 无项目核心信息查看权限时对合同金额做脱敏（保持前端 number 类型兼容）
+  const canViewCoreInfo = user.assignedRoleNames.includes(ADMIN_ROLE_NAME)
+    || await userHasPermission(user, "project-info:core-view")
 
   const projects = await prisma.project.findMany({
     where,
@@ -34,7 +42,7 @@ export async function GET(req: NextRequest) {
       name: p.name,
       code: p.code,
       clientName: p.clientName,
-      amountWan: p.amountWan,
+      amountWan: canViewCoreInfo ? p.amountWan : 0,
       deviceCount: p.deviceCount,
       repairCycleDays: p.repairCycleDays,
       startDate: p.startDate,

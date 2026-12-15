@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   getProjectGanttCalendarMode: vi.fn(),
   convertFixedSuccessorsBlockedByActualCompletion: vi.fn(),
   refreshProjectGanttDerivedState: vi.fn(),
+  projectMemberFindFirst: vi.fn(),
 }));
 
 vi.mock("@/lib/server-auth", () => ({
@@ -32,6 +33,9 @@ vi.mock("@/lib/gantt-task-service", () => ({
   convertFixedSuccessorsBlockedByActualCompletion: mocks.convertFixedSuccessorsBlockedByActualCompletion,
   refreshProjectGanttDerivedState: mocks.refreshProjectGanttDerivedState,
 }));
+vi.mock("@/lib/prisma", () => ({
+  prisma: { projectMember: { findFirst: mocks.projectMemberFindFirst } },
+}));
 
 const user = {
   userId: "account-owner",
@@ -45,6 +49,7 @@ describe("POST /api/projects/:id/gantt-tasks/:taskId/progress-submissions", () =
     vi.clearAllMocks();
     mocks.getAuthenticatedUser.mockResolvedValue(user);
     mocks.userHasPermission.mockResolvedValue(true);
+    mocks.projectMemberFindFirst.mockResolvedValue({ id: "member-1" });
     mocks.startApprovalWorkflow.mockResolvedValue({
       id: "approval-1",
       createdAt: new Date("2026-08-17T00:00:00.000Z"),
@@ -100,6 +105,26 @@ describe("POST /api/projects/:id/gantt-tasks/:taskId/progress-submissions", () =
     }), { params: Promise.resolve({ id: "project-1", taskId: "task-1" }) });
 
     expect(response.status).toBe(403);
+    expect(mocks.startApprovalWorkflow).not.toHaveBeenCalled();
+  });
+
+  it("returns 403 for a non-member before starting a progress approval", async () => {
+    mocks.getAuthenticatedUser.mockResolvedValue({
+      userId: "outsider-1",
+      displayName: "外部人员",
+      assignedRoleNames: ["项目成员"],
+    });
+    mocks.projectMemberFindFirst.mockResolvedValue(null);
+    const { POST } = await import("./route");
+    const response = await POST(new NextRequest("http://localhost/api/projects/project-1/gantt-tasks/task-1/progress-submissions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ progress: 50 }),
+    }), { params: Promise.resolve({ id: "project-1", taskId: "task-1" }) });
+    const body = await response.json();
+
+    expect(response.status).toBe(403);
+    expect(body).toMatchObject({ success: false, error: "权限不足" });
     expect(mocks.startApprovalWorkflow).not.toHaveBeenCalled();
   });
 });

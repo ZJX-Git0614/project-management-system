@@ -1,8 +1,10 @@
 import { NextRequest } from "next/server";
 
 import { prisma } from "@/lib/prisma";
-import { getUserFromRequest } from "@/lib/auth";
-import { ensureMutableProject, err, notFound, ok, unauthorized } from "@/lib/api-utils";
+import { ensureMutableProject, err, notFound, ok } from "@/lib/api-utils";
+import { acquireProjectWriteLock } from "@/lib/pg-project-lock";
+import { requireProjectAccess } from "@/lib/project-access";
+import { isAuthFailure, requirePermission } from "@/lib/server-auth";
 
 const serialize = (item: {
   id: string;
@@ -54,8 +56,10 @@ export async function PUT(
   { params }: { params: Promise<{ id: string; itemId: string }> },
 ) {
   const { id, itemId } = await params;
-  const user = getUserFromRequest(req);
-  if (!user) return unauthorized();
+  const user = await requirePermission(req, "project-budget:edit");
+  if (isAuthFailure(user)) return user;
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
 
   const mutableError = await ensureMutableProject(id);
   if (mutableError) return mutableError;
@@ -87,20 +91,23 @@ export async function PUT(
   });
   if ("error" in data) return err(data.error);
 
-  const item = await prisma.projectBudgetItem.update({
-    where: { id: itemId },
-    data: { categoryId, ...data.fields },
-  });
-
-  await prisma.operationHistory.create({
-    data: {
-      projectId: id,
-      entityType: "PROJECT_BUDGET_ITEM",
-      entityId: item.id,
-      actionType: "UPDATE",
-      operator: user.displayName,
-      detail: `更新预算条目（${category.name}）`,
-    },
+  const item = await prisma.$transaction(async (tx) => {
+    await acquireProjectWriteLock(tx, id, "project-budget");
+    const updated = await tx.projectBudgetItem.update({
+      where: { id: itemId },
+      data: { categoryId, ...data.fields },
+    });
+    await tx.operationHistory.create({
+      data: {
+        projectId: id,
+        entityType: "PROJECT_BUDGET_ITEM",
+        entityId: updated.id,
+        actionType: "UPDATE",
+        operator: user.displayName,
+        detail: `更新预算条目（${category.name}）`,
+      },
+    });
+    return updated;
   });
 
   return ok(serialize(item));
@@ -112,8 +119,10 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string; itemId: string }> },
 ) {
   const { id, itemId } = await params;
-  const user = getUserFromRequest(req);
-  if (!user) return unauthorized();
+  const user = await requirePermission(req, "project-budget:delete");
+  if (isAuthFailure(user)) return user;
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
 
   const mutableError = await ensureMutableProject(id);
   if (mutableError) return mutableError;
@@ -124,17 +133,19 @@ export async function DELETE(
   });
   if (!existing || existing.projectId !== id) return notFound("预算条目");
 
-  await prisma.projectBudgetItem.delete({ where: { id: itemId } });
-
-  await prisma.operationHistory.create({
-    data: {
-      projectId: id,
-      entityType: "PROJECT_BUDGET_ITEM",
-      entityId: itemId,
-      actionType: "DELETE",
-      operator: user.displayName,
-      detail: `删除预算条目（${existing.category?.name ?? ""}）`,
-    },
+  await prisma.$transaction(async (tx) => {
+    await acquireProjectWriteLock(tx, id, "project-budget");
+    await tx.projectBudgetItem.delete({ where: { id: itemId } });
+    await tx.operationHistory.create({
+      data: {
+        projectId: id,
+        entityType: "PROJECT_BUDGET_ITEM",
+        entityId: itemId,
+        actionType: "DELETE",
+        operator: user.displayName,
+        detail: `删除预算条目（${existing.category?.name ?? ""}）`,
+      },
+    });
   });
 
   return ok({ id: itemId });

@@ -1,27 +1,14 @@
 import type { NextRequest } from "next/server";
 
-import { forbidden, unauthorized } from "@/lib/api-utils";
-import { getUserFromRequest } from "@/lib/auth";
-import { ADMIN_ROLE_NAME } from "@/lib/permissions";
-import { prisma } from "@/lib/prisma";
+import { isAuthFailure, requireSystemAdmin } from "@/lib/server-auth";
 
+/**
+ * 超管守卫：统一复用 requireSystemAdmin，确保同时校验
+ * 账号启用状态、管理员角色与改密后旧 Token 失效（passwordUpdatedAt）。
+ * 返回形状保持 { response } | { user }，与既有调用方兼容。
+ */
 export const requireSuperAdmin = async (req: NextRequest) => {
-  const user = getUserFromRequest(req);
-  if (!user) return { response: unauthorized() } as const;
-
-  const account = await prisma.userAccount.findUnique({
-    where: { id: user.userId },
-    select: { enabled: true, displayName: true, assignedRoleNames: true },
-  });
-  if (!account?.enabled) return { response: unauthorized() } as const;
-
-  let roleNames: string[] = [];
-  try {
-    const parsed = JSON.parse(account.assignedRoleNames);
-    if (Array.isArray(parsed)) roleNames = parsed.filter((role): role is string => typeof role === "string");
-  } catch {
-    roleNames = [];
-  }
-  if (!roleNames.includes(ADMIN_ROLE_NAME)) return { response: forbidden() } as const;
-  return { user: { ...user, displayName: account.displayName } } as const;
+  const user = await requireSystemAdmin(req);
+  if (isAuthFailure(user)) return { response: user } as const;
+  return { user } as const;
 };

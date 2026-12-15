@@ -3,6 +3,7 @@ import { NextRequest } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { ensureMutableProject, err, notFound, ok } from "@/lib/api-utils";
 import { getGanttPlanMutationBlockReasonForActor } from "@/lib/gantt-baseline-service";
+import { requireProjectAccess } from "@/lib/project-access";
 import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth";
 import {
   estimatedHoursForDuration,
@@ -43,6 +44,8 @@ export async function GET(
   const user = await getAuthenticatedUser(req);
   if (!user) return err("未登录", 401);
   if (!(await userHasPermission(user, "project-gantt:view"))) return err("权限不足", 403);
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
 
   const project = await prisma.project.findUnique({ where: { id } });
   if (!project) return notFound("项目");
@@ -68,6 +71,8 @@ export async function POST(
   const user = await getAuthenticatedUser(req);
   if (!user) return err("未登录", 401);
   if (!(await userHasPermission(user, "project-gantt:create"))) return err("权限不足", 403);
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
 
   const mutableError = await ensureMutableProject(id);
   if (mutableError) return mutableError;

@@ -1,7 +1,8 @@
 import { NextRequest } from "next/server"
 import { prisma } from "@/lib/prisma"
-import { err, forbidden, notFound, ok, unauthorizedFromRequest } from "@/lib/api-utils"
+import { err, forbidden, notFound, ok } from "@/lib/api-utils"
 import { replaceGanttOwnerMember } from "@/lib/gantt-owner-service"
+import { ADMIN_ROLE_NAME } from "@/lib/permissions"
 import { syncRoleConfigPersonsFromAccounts } from "@/lib/role-persons"
 import { projectMemberAccountWhere } from "@/lib/project-member-accounts"
 import {
@@ -9,19 +10,23 @@ import {
   normalizeRoleNames,
   parseRoleNames,
 } from "@/lib/role-assignments"
-import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth"
+import { isAuthFailure, requirePermission } from "@/lib/server-auth"
 
 export async function PUT(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params
-  const user = await getAuthenticatedUser(req)
-  if (!user) return unauthorizedFromRequest(req)
-  if (!await userHasPermission(user, "account-management:edit")) return forbidden()
+  const user = await requirePermission(req, "account-management:edit")
+  if (isAuthFailure(user)) return user
 
   const existing = await prisma.userAccount.findUnique({ where: { id } })
   if (!existing) return notFound("账号")
+
+  // 管理员账号的启停与角色调整属于超管专属操作，防止委托的账号编辑权限越权接管超管
+  const operatorIsAdmin = user.assignedRoleNames.includes(ADMIN_ROLE_NAME)
+  const existingRoleNames = parseRoleNames(existing.assignedRoleNames)
+  if (!operatorIsAdmin && existingRoleNames.includes(ADMIN_ROLE_NAME)) return forbidden()
 
   const body = await req.json()
   const updateData: Record<string, unknown> = {}
@@ -38,13 +43,15 @@ export async function PUT(
   // 项目成员通过 accountId 关联账号；personName 仅作为展示快照保留。
   const oldDisplayName = existing.displayName
   const newDisplayName = body.displayName ?? oldDisplayName
-  const oldRoleNames = parseRoleNames(existing.assignedRoleNames)
+  const oldRoleNames = existingRoleNames
   if (body.assignedRoleNames !== undefined && !Array.isArray(body.assignedRoleNames)) {
     return err("项目角色格式不正确")
   }
   const newRoleNames = body.assignedRoleNames === undefined
     ? oldRoleNames
     : normalizeRoleNames(body.assignedRoleNames)
+  // 也不允许非超管把管理员角色授予任何账号（含自己）
+  if (!operatorIsAdmin && newRoleNames.includes(ADMIN_ROLE_NAME)) return forbidden()
   const { addedRoleNames, removedRoleNames } = diffRoleNames(oldRoleNames, newRoleNames)
   const rolesChanged = addedRoleNames.length > 0 || removedRoleNames.length > 0
 
@@ -190,12 +197,19 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params
-  const user = await getAuthenticatedUser(req)
-  if (!user) return unauthorizedFromRequest(req)
-  if (!await userHasPermission(user, "account-management:edit")) return forbidden()
+  const user = await requirePermission(req, "account-management:edit")
+  if (isAuthFailure(user)) return user
 
   const existing = await prisma.userAccount.findUnique({ where: { id } })
   if (!existing) return notFound("账号")
+
+  // 管理员账号删除属于超管专属操作
+  if (
+    !user.assignedRoleNames.includes(ADMIN_ROLE_NAME)
+    && parseRoleNames(existing.assignedRoleNames).includes(ADMIN_ROLE_NAME)
+  ) {
+    return forbidden()
+  }
 
   // 检查该账号是否仍关联项目成员；兼容尚未回填 accountId 的旧备份数据。
   const memberProjects = await prisma.projectMember.findMany({

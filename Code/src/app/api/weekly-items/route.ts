@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server"
+import type { Prisma } from "@prisma/client"
 import { prisma } from "@/lib/prisma"
-import { getUserFromRequest } from "@/lib/auth"
-import { ok, err, unauthorized } from "@/lib/api-utils"
+import { ok, err, ensureMutableProject } from "@/lib/api-utils"
 import { isValidItemProgress, itemProgressFields } from "@/lib/item-progress"
 import {
   findProjectTasks,
@@ -10,7 +10,10 @@ import {
   serializeWeeklyItem,
   WEEKLY_ITEM_RELATION_INCLUDE,
 } from "@/lib/project-associations"
-import { nextWeeklyMatterCode, renumberWeeklyMatterCodesByProject } from "@/lib/weekly-matter-codes"
+import { accessibleProjectWhere, requireProjectAccess } from "@/lib/project-access"
+import { acquireProjectWriteLock } from "@/lib/pg-project-lock"
+import { isAuthFailure, requirePermission } from "@/lib/server-auth"
+import { nextWeeklyMatterCode } from "@/lib/weekly-matter-codes"
 
 const EXTRA_FIELDS: readonly string[] = [
   "plannedStartDate", "actualStartDate", "plannedEndDate", "actualEndDate",
@@ -25,33 +28,27 @@ function buildExtraData(body: Record<string, unknown>): Record<string, unknown> 
   return data
 }
 
-async function normalizeWeeklyMatterCodes<T extends { id: string; projectId: string; matterCode: string; sortOrder?: number; createdAt: Date | string }>(items: T[]) {
-  const codedItems = renumberWeeklyMatterCodesByProject(items)
-  await Promise.all(
-    codedItems
-      .filter((item, index) => item.matterCode !== items[index].matterCode)
-      .map((item) => prisma.weeklyItem.update({
-        where: { id: item.id },
-        data: { matterCode: item.matterCode },
-      }))
-  )
-  return codedItems
-}
-
 // GET /api/weekly-items?projectId=&startDate=&endDate=
 export async function GET(req: NextRequest) {
-  const user = getUserFromRequest(req)
-  if (!user) return unauthorized()
+  const user = await requirePermission(req, "weekly-items:view")
+  if (isAuthFailure(user)) return user
 
   const { searchParams } = new URL(req.url)
-  const projectId = searchParams.get("projectId")
+  const projectId = searchParams.get("projectId")?.trim() || null
   const startDate = searchParams.get("startDate")
   const endDate = searchParams.get("endDate")
 
-  const where: Record<string, unknown> = {}
-  if (projectId) where.projectId = projectId
+  const where: Prisma.WeeklyItemWhereInput = {}
+  if (projectId) {
+    const accessError = await requireProjectAccess(user, projectId)
+    if (accessError) return accessError
+    where.projectId = projectId
+  } else {
+    // 跨项目周报视图：仅返回当前用户有权访问的项目事项
+    where.project = accessibleProjectWhere(user)
+  }
   if (startDate || endDate) {
-    const dueDateRange: Record<string, string> = {}
+    const dueDateRange: Prisma.StringFilter = {}
     if (startDate) dueDateRange.gte = startDate
     if (endDate) dueDateRange.lte = endDate
     where.OR = [
@@ -66,14 +63,13 @@ export async function GET(req: NextRequest) {
     include: WEEKLY_ITEM_RELATION_INCLUDE,
   })
 
-  const normalizedItems = await normalizeWeeklyMatterCodes(items)
-
-  return ok(normalizedItems.map(serializeWeeklyItem))
+  // 只读查询：严禁在此处重编号或更新任何事项编号
+  return ok(items.map(serializeWeeklyItem))
 }
 
 export async function POST(req: NextRequest) {
-  const user = getUserFromRequest(req)
-  if (!user) return unauthorized()
+  const user = await requirePermission(req, "weekly-items:create")
+  if (isAuthFailure(user)) return user
 
   const body = await req.json()
   if (!body.projectId) return err("项目 ID 不能为空")
@@ -86,15 +82,16 @@ export async function POST(req: NextRequest) {
     typeof body.actualEndDate === "string" ? body.actualEndDate : "",
   )
 
-  const project = await prisma.project.findUnique({ where: { id: body.projectId } })
-  if (!project) return err("项目不存在")
-  if (project.status === "COMPLETED" || project.status === "VOIDED") {
-    return err("项目已作废或已完成，不允许添加事项")
-  }
+  const accessError = await requireProjectAccess(user, body.projectId)
+  if (accessError) return accessError
+  const mutableError = await ensureMutableProject(body.projectId)
+  if (mutableError) return mutableError
 
   const taskIds = relationIdsFromBody(body, "ganttTaskIds", "ganttTaskId") ?? []
   try {
     const item = await prisma.$transaction(async (tx) => {
+      // 写事务首行加项目级咨询锁，保证事项自动编号在并发下不重复
+      await acquireProjectWriteLock(tx, body.projectId, "weekly-item")
       const tasks = await findProjectTasks(tx, body.projectId, taskIds)
       const existingItems = await tx.weeklyItem.findMany({
         where: { projectId: body.projectId },

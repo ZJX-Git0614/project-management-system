@@ -1,10 +1,11 @@
 import { NextRequest } from "next/server"
 import { prisma } from "@/lib/prisma"
-import { ok, err, forbidden, notFound, unauthorizedFromRequest } from "@/lib/api-utils"
+import { ok, err, notFound } from "@/lib/api-utils"
+import { requireProjectAccess } from "@/lib/project-access"
 import { resolveProjectMemberAccount } from "@/lib/project-member-accounts"
 import { getValidProjectRoleNames, serializeProjectMember } from "@/lib/project-member-view"
 import { parseRoleNames } from "@/lib/role-assignments"
-import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth"
+import { isAuthFailure, requirePermission } from "@/lib/server-auth"
 
 // GET /api/projects/[id]/members
 export async function GET(
@@ -12,9 +13,10 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params
-  const user = await getAuthenticatedUser(req)
-  if (!user) return unauthorizedFromRequest(req)
-  if (!await userHasPermission(user, "project-members:view")) return forbidden()
+  const user = await requirePermission(req, "project-members:view")
+  if (isAuthFailure(user)) return user
+  const accessError = await requireProjectAccess(user, id)
+  if (accessError) return accessError
 
   const project = await prisma.project.findUnique({ where: { id }, select: { id: true } })
   if (!project) return notFound("项目")
@@ -34,9 +36,10 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params
-  const user = await getAuthenticatedUser(req)
-  if (!user) return unauthorizedFromRequest(req)
-  if (!await userHasPermission(user, "project-members:create")) return forbidden()
+  const user = await requirePermission(req, "project-members:create")
+  if (isAuthFailure(user)) return user
+  const accessError = await requireProjectAccess(user, id)
+  if (accessError) return accessError
 
   const project = await prisma.project.findUnique({ where: { id } })
   if (!project) return notFound("项目")

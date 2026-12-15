@@ -5,6 +5,7 @@ import { extname } from "node:path";
 
 import { ensureMutableProject, err, notFound, ok } from "@/lib/api-utils";
 import { getGanttPlanMutationBlockReasonForActor } from "@/lib/gantt-baseline-service";
+import { requireProjectAccess } from "@/lib/project-access";
 import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth";
 import { extractAssistantDocument } from "@/lib/assistant-document-processing";
 import { estimatedHoursForDuration, roundGanttHours } from "@/lib/gantt-calendar";
@@ -44,6 +45,8 @@ export async function POST(
     : ["project-gantt:create", "project-gantt:edit"];
   const permitted = await Promise.all(requiredPermissions.map((permission) => userHasPermission(user, permission)));
   if (permitted.some((allowed) => !allowed)) return err("权限不足", 403);
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
   const requestedStatusDate = String(formData.get("statusDate") || "").trim();
   const matchResolutions = (() => {
     try {
@@ -330,7 +333,7 @@ export async function POST(
         const existingId = existingIdByExternalId.get(task.externalId);
         if (existingId) {
           const updated = await tx.projectGanttTask.update({
-            where: { id: existingId },
+            where: { id: existingId, projectId: id },
             data: {
               ...data,
               ownerLinks: {

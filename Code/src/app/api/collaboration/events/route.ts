@@ -1,7 +1,15 @@
 import { NextRequest } from "next/server";
 
-import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth";
+import {
+  advanceCollaborationCursor,
+  advanceCollaborationPollState,
+  buildCollaborationMessageWhere,
+  COLLABORATION_SSE_PAGE_SIZE,
+  parseCollaborationCursor,
+  sleep,
+} from "@/lib/collaboration-events";
 import { prisma } from "@/lib/prisma";
+import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
 
@@ -11,34 +19,64 @@ export async function GET(req: NextRequest) {
     return new Response("Unauthorized", { status: 401 });
   }
   const encoder = new TextEncoder();
+  const { searchParams } = req.nextUrl;
+  // P0.5：复合游标 (createdAt, id)，同一毫秒内多条消息不会漏推；缺省回退最近 60 秒。
+  let cursor = parseCollaborationCursor(searchParams.get("since"), searchParams.get("lastId"));
+  let consecutiveEmptyPolls = 0;
   let closed = false;
-  const requestedCursor = req.nextUrl.searchParams.get("since");
-  const parsedCursor = requestedCursor ? new Date(requestedCursor) : new Date(Date.now() - 60_000);
-  let cursor = Number.isNaN(parsedCursor.getTime()) ? new Date(Date.now() - 60_000) : parsedCursor;
+  const streamAbort = new AbortController();
+  const stop = () => {
+    if (closed) return;
+    closed = true;
+    streamAbort.abort();
+  };
+  // 客户端关闭标签页（请求 abort）时立即中断 sleep 并退出轮询循环。
+  req.signal.addEventListener("abort", stop, { once: true });
+  if (req.signal.aborted) stop();
+
   const stream = new ReadableStream({
     async start(controller) {
-      const send = (event: string, data: unknown) => controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
-      send("ready", { connectedAt: new Date().toISOString() });
-      while (!closed) {
-        const messages = await prisma.collaborationMessage.findMany({
-          where: { createdAt: { gt: cursor }, thread: { participants: { some: { accountId: user.userId } } } },
-          orderBy: { createdAt: "asc" },
-          take: 100,
-        }).catch(() => []);
-        for (const message of messages) {
-          send("message", message);
-          cursor = message.createdAt;
+      const send = (event: string, data: unknown) => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+        } catch {
+          stop();
         }
-        send("heartbeat", { at: new Date().toISOString() });
-        await new Promise((resolve) => setTimeout(resolve, 2000));
+      };
+      send("ready", { connectedAt: new Date().toISOString() });
+      try {
+        while (!closed) {
+          // 先查一次再 sleep：连接建立后立即推送首包，避免首包延迟与空转轮询。
+          const messages = await prisma.collaborationMessage.findMany({
+            where: buildCollaborationMessageWhere(user.userId, cursor),
+            orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+            take: COLLABORATION_SSE_PAGE_SIZE,
+          }).catch(() => []);
+          if (closed) break;
+          for (const message of messages) {
+            send("message", message);
+            cursor = advanceCollaborationCursor(cursor, message);
+          }
+          send("heartbeat", { at: new Date().toISOString() });
+          // 自适应退避：有消息 2s；连续 5 次空轮询 4s；连续 15 次空轮询 8s。
+          const pollState = advanceCollaborationPollState(messages.length, consecutiveEmptyPolls);
+          consecutiveEmptyPolls = pollState.consecutiveEmptyPolls;
+          await sleep(pollState.intervalMs, streamAbort.signal);
+        }
+      } finally {
+        req.signal.removeEventListener("abort", stop);
+        try {
+          controller.close();
+        } catch {
+          // 流已由 cancel() 关闭时忽略重复 close。
+        }
       }
-      controller.close();
     },
     cancel() {
-      closed = true;
+      stop();
     },
   });
-  req.signal.addEventListener("abort", () => { closed = true; });
   return new Response(stream, {
     headers: {
       "Content-Type": "text/event-stream",

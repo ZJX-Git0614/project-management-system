@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   getAuthenticatedUser: vi.fn(),
   userHasPermission: vi.fn(),
   projectFindUnique: vi.fn(),
+  projectMemberFindFirst: vi.fn(),
   getProjectGanttBaselineOverview: vi.fn(),
   getGanttBaselinePermissions: vi.fn(),
   isProjectGanttManager: vi.fn(),
@@ -20,6 +21,7 @@ vi.mock("@/lib/server-auth", () => ({
 vi.mock("@/lib/prisma", () => ({
   prisma: {
     project: { findUnique: mocks.projectFindUnique },
+    projectMember: { findFirst: mocks.projectMemberFindFirst },
   },
 }));
 
@@ -44,6 +46,7 @@ describe("POST /api/projects/:id/gantt-tasks/baseline", () => {
       assignedRoleNames: ["项目经理"],
     });
     mocks.userHasPermission.mockResolvedValue(true);
+    mocks.projectMemberFindFirst.mockResolvedValue({ id: "member-1" });
     mocks.projectFindUnique.mockResolvedValue({
       id: "project-1",
       ganttRevision: 42,
@@ -96,5 +99,50 @@ describe("POST /api/projects/:id/gantt-tasks/baseline", () => {
         warnings: [expect.objectContaining({ code: "CROSS_PROJECT_RESOURCE_CONFLICT" })],
       },
     });
+  });
+});
+
+describe("project access isolation on /api/projects/:id/gantt-tasks/baseline", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.getAuthenticatedUser.mockResolvedValue({
+      userId: "outsider-1",
+      displayName: "外部人员",
+      assignedRoleNames: ["项目成员"],
+    });
+    mocks.userHasPermission.mockResolvedValue(true);
+    mocks.projectMemberFindFirst.mockResolvedValue(null);
+    mocks.projectFindUnique.mockResolvedValue({
+      id: "project-1",
+      ganttRevision: 42,
+      ganttBaselineVersion: 0,
+      ganttBaselineState: "DRAFT",
+      status: "IN_PROGRESS",
+    });
+    mocks.isProjectGanttManager.mockResolvedValue(false);
+    mocks.getGanttBaselinePermissions.mockReturnValue({ canPublish: false, canPrepareDraft: false });
+  });
+
+  it("returns 403 for a non-member reading the baseline overview", async () => {
+    const { GET } = await import("./route");
+    const response = await GET(new NextRequest("http://localhost/api/projects/project-1/gantt-tasks/baseline"), {
+      params: Promise.resolve({ id: "project-1" }),
+    });
+
+    expect(response.status).toBe(403);
+    expect(mocks.getProjectGanttBaselineOverview).not.toHaveBeenCalled();
+  });
+
+  it("returns 403 for a non-member running a baseline write action", async () => {
+    const { POST } = await import("./route");
+    const response = await POST(new NextRequest("http://localhost/api/projects/project-1/gantt-tasks/baseline", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "VALIDATE" }),
+    }), { params: Promise.resolve({ id: "project-1" }) });
+
+    expect(response.status).toBe(403);
+    expect(mocks.refreshProjectGanttDerivedState).not.toHaveBeenCalled();
+    expect(mocks.publishProjectGanttBaseline).not.toHaveBeenCalled();
   });
 });

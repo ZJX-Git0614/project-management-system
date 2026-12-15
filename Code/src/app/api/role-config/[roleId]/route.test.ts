@@ -1,9 +1,10 @@
 import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { forbidden } from "@/lib/api-utils";
+
 const mocks = vi.hoisted(() => ({
-  getAuthenticatedUser: vi.fn(),
-  userHasPermission: vi.fn(),
+  requirePermission: vi.fn(),
   replaceGanttOwnerMember: vi.fn(),
   syncRoleConfigPersonsFromAccounts: vi.fn(),
   roleConfigFindUnique: vi.fn(),
@@ -23,10 +24,9 @@ const mocks = vi.hoisted(() => ({
   txRoleDelete: vi.fn(),
 }));
 
-vi.mock("@/lib/auth", () => ({ getUserFromRequest: vi.fn() }));
 vi.mock("@/lib/server-auth", () => ({
-  getAuthenticatedUser: mocks.getAuthenticatedUser,
-  userHasPermission: mocks.userHasPermission,
+  requirePermission: mocks.requirePermission,
+  isAuthFailure: (value: unknown) => value instanceof Response,
 }));
 vi.mock("@/lib/gantt-owner-service", () => ({ replaceGanttOwnerMember: mocks.replaceGanttOwnerMember }));
 vi.mock("@/lib/role-persons", () => ({
@@ -77,8 +77,7 @@ const roleConfig = {
 describe("/api/role-config/:roleId write integrity", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.getAuthenticatedUser.mockResolvedValue({ displayName: "管理员", assignedRoleNames: ["管理员"] });
-    mocks.userHasPermission.mockResolvedValue(true);
+    mocks.requirePermission.mockResolvedValue({ displayName: "管理员", assignedRoleNames: ["管理员"] });
     mocks.roleConfigFindUnique.mockImplementation(({ where }) => where.id ? roleConfig : null);
     mocks.accountFindMany.mockResolvedValue([]);
     mocks.memberFindMany.mockResolvedValue([]);
@@ -89,7 +88,7 @@ describe("/api/role-config/:roleId write integrity", () => {
   });
 
   it("rejects writes without role-config edit permission", async () => {
-    mocks.userHasPermission.mockResolvedValue(false);
+    mocks.requirePermission.mockResolvedValue(forbidden());
     const { PUT } = await import("./route");
     const request = new Request("http://localhost/api/role-config/role-1", {
       method: "PUT",
@@ -100,6 +99,21 @@ describe("/api/role-config/:roleId write integrity", () => {
     const response = await PUT(request as never, { params: Promise.resolve({ roleId: "role-1" }) });
 
     expect(response.status).toBe(403);
+    expect(mocks.requirePermission).toHaveBeenCalledWith(expect.anything(), "role-config:edit");
+    expect(mocks.roleConfigFindUnique).not.toHaveBeenCalled();
+  });
+
+  it("requires role-config view permission for impact reads", async () => {
+    mocks.requirePermission.mockResolvedValue(forbidden());
+    const { GET } = await import("./route");
+
+    const response = await GET(
+      new Request("http://localhost/api/role-config/role-1") as never,
+      { params: Promise.resolve({ roleId: "role-1" }) },
+    );
+
+    expect(response.status).toBe(403);
+    expect(mocks.requirePermission).toHaveBeenCalledWith(expect.anything(), "role-config:view");
     expect(mocks.roleConfigFindUnique).not.toHaveBeenCalled();
   });
 

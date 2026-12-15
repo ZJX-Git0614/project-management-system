@@ -1,7 +1,8 @@
 import { NextRequest } from "next/server"
 import { prisma } from "@/lib/prisma"
-import { getUserFromRequest } from "@/lib/auth"
-import { ok, err, unauthorized, notFound } from "@/lib/api-utils"
+import { ok, err, ensureMutableProject, notFound } from "@/lib/api-utils"
+import { acquireProjectWriteLock } from "@/lib/pg-project-lock"
+import { requireProjectAccess } from "@/lib/project-access"
 import {
   findProjectMatters,
   relationIdsFromBody,
@@ -10,6 +11,7 @@ import {
   serializeRisk,
 } from "@/lib/project-associations"
 import { renumberRiskCodes } from "@/lib/risk-register-codes"
+import { isAuthFailure, requirePermission } from "@/lib/server-auth"
 
 const PUTTABLE_FIELDS = [
   "riskName", "category", "trigger",
@@ -22,8 +24,12 @@ export async function PUT(
   { params }: { params: Promise<{ id: string; riskId: string }> }
 ) {
   const { id, riskId } = await params
-  const user = getUserFromRequest(req)
-  if (!user) return unauthorized()
+  const user = await requirePermission(req, "risk-register:edit")
+  if (isAuthFailure(user)) return user
+  const accessError = await requireProjectAccess(user, id)
+  if (accessError) return accessError
+  const mutableError = await ensureMutableProject(id)
+  if (mutableError) return mutableError
 
   const existing = await prisma.riskRegisterItem.findFirst({ where: { id: riskId, projectId: id } })
   if (!existing) return notFound("风险条目")
@@ -59,13 +65,18 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string; riskId: string }> }
 ) {
   const { id, riskId } = await params
-  const user = getUserFromRequest(req)
-  if (!user) return unauthorized()
+  const user = await requirePermission(req, "risk-register:delete")
+  if (isAuthFailure(user)) return user
+  const accessError = await requireProjectAccess(user, id)
+  if (accessError) return accessError
+  const mutableError = await ensureMutableProject(id)
+  if (mutableError) return mutableError
 
   const existing = await prisma.riskRegisterItem.findFirst({ where: { id: riskId, projectId: id } })
   if (!existing) return notFound("风险条目")
 
   await prisma.$transaction(async (tx) => {
+    await acquireProjectWriteLock(tx, id, "risk-register")
     await tx.riskRegisterItem.delete({ where: { id: riskId } })
     const remainingItems = await tx.riskRegisterItem.findMany({
       where: { projectId: id },

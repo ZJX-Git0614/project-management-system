@@ -1,7 +1,6 @@
 import { NextRequest } from "next/server"
 import { prisma } from "@/lib/prisma"
-import { getUserFromRequest } from "@/lib/auth"
-import { ok, err, unauthorized, notFound } from "@/lib/api-utils"
+import { ok, err, ensureMutableProject, notFound } from "@/lib/api-utils"
 import { isValidItemProgress, itemProgressFields } from "@/lib/item-progress"
 import {
   findProjectTasks,
@@ -10,7 +9,10 @@ import {
   serializeWeeklyItem,
   WEEKLY_ITEM_RELATION_INCLUDE,
 } from "@/lib/project-associations"
-import { renumberWeeklyMatterCodes } from "@/lib/weekly-matter-codes"
+import { requireProjectAccess } from "@/lib/project-access"
+import { acquireProjectWriteLock } from "@/lib/pg-project-lock"
+import { isAuthFailure, requirePermission } from "@/lib/server-auth"
+import { renumberProjectWeeklyItemsInTx } from "@/lib/weekly-matter-codes"
 
 const PUTTABLE_FIELDS: readonly string[] = [
   "title", "description", "dueDate", "owner", "priority",
@@ -24,16 +26,16 @@ export async function PUT(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params
-  const user = getUserFromRequest(req)
-  if (!user) return unauthorized()
+  const user = await requirePermission(req, "weekly-items:edit")
+  if (isAuthFailure(user)) return user
 
   const existing = await prisma.weeklyItem.findUnique({ where: { id } })
   if (!existing) return notFound("项目事项")
 
-  const project = await prisma.project.findUnique({ where: { id: existing.projectId } })
-  if (project && (project.status === "COMPLETED" || project.status === "VOIDED")) {
-    return err("项目已作废或已完成，不允许修改事项")
-  }
+  const accessError = await requireProjectAccess(user, existing.projectId)
+  if (accessError) return accessError
+  const mutableError = await ensureMutableProject(existing.projectId)
+  if (mutableError) return mutableError
 
   const body = await req.json()
   const progress = body.progress === undefined ? existing.progress : body.progress
@@ -88,32 +90,20 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params
-  const user = getUserFromRequest(req)
-  if (!user) return unauthorized()
+  const user = await requirePermission(req, "weekly-items:delete")
+  if (isAuthFailure(user)) return user
 
   const existing = await prisma.weeklyItem.findUnique({ where: { id } })
   if (!existing) return notFound("项目事项")
 
-  const project = await prisma.project.findUnique({ where: { id: existing.projectId } })
-  if (project && (project.status === "COMPLETED" || project.status === "VOIDED")) {
-    return err("项目已作废或已完成，不允许删除事项")
-  }
+  const accessError = await requireProjectAccess(user, existing.projectId)
+  if (accessError) return accessError
+  const mutableError = await ensureMutableProject(existing.projectId)
+  if (mutableError) return mutableError
 
   await prisma.$transaction(async (tx) => {
+    await acquireProjectWriteLock(tx, existing.projectId, "weekly-item")
     await tx.weeklyItem.delete({ where: { id } })
-    const remainingItems = await tx.weeklyItem.findMany({
-      where: { projectId: existing.projectId },
-      orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }, { id: "asc" }],
-      select: { id: true, matterCode: true, sortOrder: true, createdAt: true },
-    })
-    const renumberedItems = renumberWeeklyMatterCodes(
-      remainingItems.map((item, index) => ({ ...item, sortOrder: index + 1 })),
-    )
-    await Promise.all(renumberedItems.map((item) => tx.weeklyItem.update({
-      where: { id: item.id },
-      data: { sortOrder: item.sortOrder, matterCode: item.matterCode },
-    })))
-
     await tx.operationHistory.create({
       data: {
         projectId: existing.projectId,
@@ -124,6 +114,8 @@ export async function DELETE(
         detail: `删除项目事项「${existing.title}」`,
       },
     })
+    // 删除后对全项目剩余事项统一重编号（写事务末尾，仅更新变化的记录）
+    await renumberProjectWeeklyItemsInTx(tx, existing.projectId)
   })
 
   return ok({ message: "已删除" })

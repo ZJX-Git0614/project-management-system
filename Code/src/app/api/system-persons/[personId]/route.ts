@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server"
 import { prisma } from "@/lib/prisma"
-import { getUserFromRequest } from "@/lib/auth"
-import { ok, unauthorized, notFound } from "@/lib/api-utils"
+import { ok, notFound } from "@/lib/api-utils"
+import { isAuthFailure, requirePermission } from "@/lib/server-auth"
 
 // DELETE /api/system-persons/[personId]
 export async function DELETE(
@@ -9,8 +9,8 @@ export async function DELETE(
   { params }: { params: Promise<{ personId: string }> }
 ) {
   const { personId } = await params
-  const user = getUserFromRequest(req)
-  if (!user) return unauthorized()
+  const user = await requirePermission(req, "role-config:edit")
+  if (isAuthFailure(user)) return user
 
   const person = await prisma.systemPerson.findUnique({
     where: { id: personId },

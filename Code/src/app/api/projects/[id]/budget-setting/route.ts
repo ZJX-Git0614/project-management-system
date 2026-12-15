@@ -1,8 +1,10 @@
 import { NextRequest } from "next/server";
 
 import { prisma } from "@/lib/prisma";
-import { getUserFromRequest } from "@/lib/auth";
-import { ensureMutableProject, err, notFound, ok, unauthorized } from "@/lib/api-utils";
+import { ensureMutableProject, err, notFound, ok } from "@/lib/api-utils";
+import { acquireProjectWriteLock } from "@/lib/pg-project-lock";
+import { requireProjectAccess } from "@/lib/project-access";
+import { isAuthFailure, requirePermission } from "@/lib/server-auth";
 
 const serialize = (s: Awaited<ReturnType<typeof prisma.projectBudgetSetting.findUnique>>) => {
   if (!s) return null;
@@ -23,8 +25,10 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const { id } = await params;
-  const user = getUserFromRequest(req);
-  if (!user) return unauthorized();
+  const user = await requirePermission(req, "project-budget:view");
+  if (isAuthFailure(user)) return user;
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
 
   const project = await prisma.project.findUnique({ where: { id } });
   if (!project) return notFound("项目");
@@ -41,8 +45,10 @@ export async function PUT(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const { id } = await params;
-  const user = getUserFromRequest(req);
-  if (!user) return unauthorized();
+  const user = await requirePermission(req, "project-budget:settings-manage");
+  if (isAuthFailure(user)) return user;
+  const accessError = await requireProjectAccess(user, id);
+  if (accessError) return accessError;
 
   const mutableError = await ensureMutableProject(id);
   if (mutableError) return mutableError;
@@ -57,21 +63,25 @@ export async function PUT(
 
   if (!Number.isFinite(profitTargetRate) || profitTargetRate < 0) return err("利润率目标必须为非负数");
 
-  const setting = await prisma.projectBudgetSetting.upsert({
-    where: { projectId: id },
-    create: { projectId: id, contractAmount, profitTargetRate, note },
-    update: { contractAmount, profitTargetRate, note },
-  });
-
-  await prisma.operationHistory.create({
-    data: {
-      projectId: id,
-      entityType: "PROJECT_BUDGET_SETTING",
-      entityId: setting.id,
-      actionType: "UPDATE",
-      operator: user.displayName,
-      detail: `更新预算设置（合同 ${contractAmount} / 利润率目标 ${profitTargetRate}%）`,
-    },
+  // P0.5：与模块快照恢复共用预算项目级写锁，避免恢复事务覆盖并发写入。
+  const setting = await prisma.$transaction(async (tx) => {
+    await acquireProjectWriteLock(tx, id, "project-budget");
+    const saved = await tx.projectBudgetSetting.upsert({
+      where: { projectId: id },
+      create: { projectId: id, contractAmount, profitTargetRate, note },
+      update: { contractAmount, profitTargetRate, note },
+    });
+    await tx.operationHistory.create({
+      data: {
+        projectId: id,
+        entityType: "PROJECT_BUDGET_SETTING",
+        entityId: saved.id,
+        actionType: "UPDATE",
+        operator: user.displayName,
+        detail: `更新预算设置（合同 ${contractAmount} / 利润率目标 ${profitTargetRate}%）`,
+      },
+    });
+    return saved;
   });
 
   return ok(serialize(setting));

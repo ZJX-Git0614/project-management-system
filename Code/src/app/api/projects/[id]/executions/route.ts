@@ -1,7 +1,8 @@
 import { NextRequest } from "next/server";
 
-import { ensureMutableProject, err, forbidden, notFound, ok, unauthorizedFromRequest } from "@/lib/api-utils";
-import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth";
+import { ensureMutableProject, err, notFound, ok } from "@/lib/api-utils";
+import { requireProjectAccess } from "@/lib/project-access";
+import { isAuthFailure, requirePermission } from "@/lib/server-auth";
 import { prisma } from "@/lib/prisma";
 import {
   normalizeExecutionStatus,
@@ -24,11 +25,12 @@ const validateTaskIds = async (projectId: string, taskIds: string[]) => {
 };
 
 export async function GET(req: NextRequest, { params }: RouteContext) {
-  const user = await getAuthenticatedUser(req);
-  if (!user) return unauthorizedFromRequest(req);
-  if (!await userHasPermission(user, "project-gantt:view")) return forbidden();
+  const user = await requirePermission(req, "project-gantt:view");
+  if (isAuthFailure(user)) return user;
 
   const { id: projectId } = await params;
+  const accessError = await requireProjectAccess(user, projectId);
+  if (accessError) return accessError;
   const project = await prisma.project.findUnique({ where: { id: projectId }, select: { id: true } });
   if (!project) return notFound("项目");
 
@@ -41,11 +43,12 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
 }
 
 export async function POST(req: NextRequest, { params }: RouteContext) {
-  const user = await getAuthenticatedUser(req);
-  if (!user) return unauthorizedFromRequest(req);
-  if (!await userHasPermission(user, "project-gantt:create")) return forbidden();
+  const user = await requirePermission(req, "project-gantt:create");
+  if (isAuthFailure(user)) return user;
 
   const { id: projectId } = await params;
+  const accessError = await requireProjectAccess(user, projectId);
+  if (accessError) return accessError;
   const readOnly = await ensureMutableProject(projectId);
   if (readOnly) return readOnly;
 

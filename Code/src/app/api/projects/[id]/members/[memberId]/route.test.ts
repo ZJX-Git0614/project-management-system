@@ -1,5 +1,7 @@
-import { NextRequest } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { forbidden } from "@/lib/api-utils";
 
 const mocks = vi.hoisted(() => {
   const tx = {
@@ -7,8 +9,7 @@ const mocks = vi.hoisted(() => {
     operationHistory: { create: vi.fn() },
   };
   return {
-    getAuthenticatedUser: vi.fn(),
-    userHasPermission: vi.fn(),
+    requirePermission: vi.fn(),
     replaceGanttOwnerMember: vi.fn(),
     projectFindUnique: vi.fn(),
     projectMemberFindFirst: vi.fn(),
@@ -22,8 +23,8 @@ const mocks = vi.hoisted(() => {
 });
 
 vi.mock("@/lib/server-auth", () => ({
-  getAuthenticatedUser: mocks.getAuthenticatedUser,
-  userHasPermission: mocks.userHasPermission,
+  requirePermission: mocks.requirePermission,
+  isAuthFailure: (value: unknown) => value instanceof NextResponse,
 }));
 vi.mock("@/lib/gantt-owner-service", () => ({
   replaceGanttOwnerMember: mocks.replaceGanttOwnerMember,
@@ -47,8 +48,11 @@ const params = { params: Promise.resolve({ id: "project-1", memberId: "member-1"
 describe("project member removal", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.getAuthenticatedUser.mockResolvedValue({ displayName: "管理员" });
-    mocks.userHasPermission.mockResolvedValue(true);
+    mocks.requirePermission.mockResolvedValue({
+      userId: "admin-1",
+      displayName: "管理员",
+      assignedRoleNames: ["管理员"],
+    });
     mocks.projectFindUnique.mockResolvedValue({ id: "project-1", status: "IN_PROGRESS" });
     mocks.projectMemberFindFirst.mockResolvedValue({
       id: "member-1",
@@ -104,5 +108,31 @@ describe("project member removal", () => {
       replacementPersonName: null,
     }));
     expect(mocks.tx.projectMember.delete).toHaveBeenCalledWith({ where: { id: "member-1" } });
+  });
+
+  it("returns 403 when the caller has no project-members:delete permission", async () => {
+    mocks.requirePermission.mockResolvedValue(forbidden());
+    const { GET } = await import("./route");
+    const response = await GET(new NextRequest("http://localhost/api/projects/project-1/members/member-1"), params);
+
+    expect(response.status).toBe(403);
+    expect(mocks.requirePermission).toHaveBeenCalledWith(expect.anything(), "project-members:delete");
+    expect(mocks.projectMemberFindFirst).not.toHaveBeenCalled();
+  });
+
+  it("returns 403 for non-members before computing the removal impact", async () => {
+    mocks.requirePermission.mockResolvedValue({
+      userId: "outsider-1",
+      displayName: "外部人员",
+      assignedRoleNames: ["项目成员"],
+    });
+    mocks.projectMemberFindFirst.mockResolvedValueOnce(null);
+
+    const { GET } = await import("./route");
+    const response = await GET(new NextRequest("http://localhost/api/projects/project-1/members/member-1"), params);
+
+    expect(response.status).toBe(403);
+    expect(mocks.projectMemberFindMany).not.toHaveBeenCalled();
+    expect(mocks.transaction).not.toHaveBeenCalled();
   });
 });

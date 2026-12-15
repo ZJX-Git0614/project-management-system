@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server"
 import { prisma } from "@/lib/prisma"
 import { ok, err } from "@/lib/api-utils"
+import { accessibleProjectWhere } from "@/lib/project-access"
 import { getAuthenticatedUser, userHasPermission } from "@/lib/server-auth"
 import { ProjectStatus } from "@/domain/enums"
 
@@ -10,6 +11,8 @@ export async function GET(req: NextRequest) {
   const user = await getAuthenticatedUser(req)
   if (!user) return err("未登录", 401)
   if (!await userHasPermission(user, "project-gantt:view")) return err("权限不足", 403)
+  // P0.2：总览只聚合当前账号有项目访问权的项目，禁止向非管理员泄露全公司项目与任务。
+  const projectWhere = accessibleProjectWhere(user)
 
   const today = new Date()
   const day = today.getDay() || 7
@@ -29,13 +32,14 @@ export async function GET(req: NextRequest) {
     weeklyDone,
     ganttTasks,
   ] = await Promise.all([
-    prisma.project.count(),
-    prisma.project.count({ where: { status: ProjectStatus.IN_PROGRESS } }),
-    prisma.project.count({ where: { status: ProjectStatus.COMPLETED } }),
-    prisma.project.count({ where: { status: ProjectStatus.VOIDED } }),
-    prisma.weeklyItem.count({ where: { dueDate: { gte: weekStart, lte: weekEnd } } }),
-    prisma.weeklyItem.count({ where: { dueDate: { gte: weekStart, lte: weekEnd }, status: "DONE" } }),
+    prisma.project.count({ where: projectWhere }),
+    prisma.project.count({ where: { ...projectWhere, status: ProjectStatus.IN_PROGRESS } }),
+    prisma.project.count({ where: { ...projectWhere, status: ProjectStatus.COMPLETED } }),
+    prisma.project.count({ where: { ...projectWhere, status: ProjectStatus.VOIDED } }),
+    prisma.weeklyItem.count({ where: { project: projectWhere, dueDate: { gte: weekStart, lte: weekEnd } } }),
+    prisma.weeklyItem.count({ where: { project: projectWhere, dueDate: { gte: weekStart, lte: weekEnd }, status: "DONE" } }),
     prisma.projectGanttTask.findMany({
+      where: { project: projectWhere },
       orderBy: [{ startDate: "asc" }, { createdAt: "asc" }],
       include: {
         project: {

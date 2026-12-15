@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { forbidden } from "@/lib/api-utils";
+
 const mocks = vi.hoisted(() => ({
-  getAuthenticatedUser: vi.fn(),
-  userHasPermission: vi.fn(),
+  requirePermission: vi.fn(),
   replaceGanttOwnerMember: vi.fn(),
   syncRoleConfigPersonsFromAccounts: vi.fn(),
   userAccountFindUnique: vi.fn(),
@@ -18,8 +19,8 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/server-auth", () => ({
-  getAuthenticatedUser: mocks.getAuthenticatedUser,
-  userHasPermission: mocks.userHasPermission,
+  requirePermission: mocks.requirePermission,
+  isAuthFailure: (value: unknown) => value instanceof Response,
 }));
 vi.mock("@/lib/gantt-owner-service", () => ({ replaceGanttOwnerMember: mocks.replaceGanttOwnerMember }));
 vi.mock("@/lib/role-persons", () => ({
@@ -49,8 +50,7 @@ vi.mock("@/lib/prisma", () => ({
 describe("PUT /api/accounts/:id", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.getAuthenticatedUser.mockResolvedValue({ displayName: "管理员", assignedRoleNames: ["管理员"] });
-    mocks.userHasPermission.mockResolvedValue(true);
+    mocks.requirePermission.mockResolvedValue({ displayName: "管理员", assignedRoleNames: ["管理员"] });
     mocks.userAccountFindUnique.mockResolvedValue({
       id: "account-1",
       displayName: "张三",
@@ -97,7 +97,7 @@ describe("PUT /api/accounts/:id", () => {
   });
 
   it("rejects account changes without account-management edit permission", async () => {
-    mocks.userHasPermission.mockResolvedValue(false);
+    mocks.requirePermission.mockResolvedValue(forbidden());
     const { PUT } = await import("./route");
     const request = new Request("http://localhost/api/accounts/account-1", {
       method: "PUT",
@@ -108,6 +108,47 @@ describe("PUT /api/accounts/:id", () => {
     const response = await PUT(request as never, { params: Promise.resolve({ id: "account-1" }) });
 
     expect(response.status).toBe(403);
+    expect(mocks.requirePermission).toHaveBeenCalledWith(expect.anything(), "account-management:edit");
     expect(mocks.userAccountFindUnique).not.toHaveBeenCalled();
+  });
+
+  it("forbids a delegated account editor from modifying an administrator account", async () => {
+    mocks.requirePermission.mockResolvedValue({ displayName: "账号管理员", assignedRoleNames: ["项目经理"] });
+    mocks.userAccountFindUnique.mockResolvedValue({
+      id: "account-admin",
+      displayName: "超级管理员",
+      assignedRoleNames: JSON.stringify(["管理员"]),
+    });
+    const { PUT } = await import("./route");
+    const request = new Request("http://localhost/api/accounts/account-admin", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: false }),
+    });
+
+    const response = await PUT(request as never, { params: Promise.resolve({ id: "account-admin" }) });
+
+    expect(response.status).toBe(403);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it("forbids a non-administrator from granting the administrator role to any account", async () => {
+    mocks.requirePermission.mockResolvedValue({ displayName: "账号管理员", assignedRoleNames: ["项目经理"] });
+    mocks.userAccountFindUnique.mockResolvedValue({
+      id: "account-1",
+      displayName: "张三",
+      assignedRoleNames: JSON.stringify(["开发"]),
+    });
+    const { PUT } = await import("./route");
+    const request = new Request("http://localhost/api/accounts/account-1", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ assignedRoleNames: ["管理员"], confirmRoleChange: true }),
+    });
+
+    const response = await PUT(request as never, { params: Promise.resolve({ id: "account-1" }) });
+
+    expect(response.status).toBe(403);
+    expect(mocks.transaction).not.toHaveBeenCalled();
   });
 });
