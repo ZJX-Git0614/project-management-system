@@ -59,6 +59,12 @@ import {
   type AssistantChatStreamEvent,
 } from "@/lib/assistant-chat-stream"
 import { TODO_CHANGED_EVENT } from "@/lib/todo-events"
+import { isImeComposing } from "@/lib/keyboard-ime"
+import {
+  emitProjectDataChanged,
+  scopesForAssistantTool,
+  type ProjectDataScope,
+} from "@/lib/project-data-events"
 import { cn } from "@/lib/utils"
 import { useSystemFeedback } from "@/components/system-feedback-provider"
 
@@ -135,10 +141,16 @@ type AssistantRuntime = {
 
 type AssistantTraceEvent = {
   id: string
-  phase: "UNDERSTAND" | "OBSERVE" | "PLAN" | "VALIDATE" | "EXECUTE" | "VERIFY" | "SYNTHESIZE"
+  phase: "UNDERSTAND" | "THINK" | "OBSERVE" | "PLAN" | "VALIDATE" | "EXECUTE" | "VERIFY" | "SYNTHESIZE"
   title: string
   summary: string
   status: "RUNNING" | "SUCCEEDED" | "FAILED"
+  /** P2.5：ReAct THINK 阶段说明标签（“分析请求与规划工具”）。 */
+  label?: string
+  /** P2.5：Read/Write 工具名；toolId 缺省时用于展示工具徽标。 */
+  toolName?: string
+  /** P2.5：ReAct 推理轮次（从 1 开始）。 */
+  step?: number
   toolId?: string
   details?: Array<{ label: string; value: string }>
 }
@@ -199,6 +211,35 @@ type AssistantChatResult = {
 }
 
 type Point = { x: number; y: number }
+type AssistantDataChangeSource = "assistant-confirm" | "assistant-auto"
+
+const collectSucceededActionScopes = (blocks: AssistantBlock[] | undefined): ProjectDataScope[] => {
+  const scopes = new Set<ProjectDataScope>()
+  for (const block of blocks ?? []) {
+    if (block.type !== "action-result" || block.action.status !== "SUCCEEDED") continue
+    for (const scope of scopesForAssistantTool(block.action.toolId)) scopes.add(scope)
+  }
+  return [...scopes]
+}
+
+const emitAssistantDataChanged = (
+  projectId: string | null,
+  scopes: ProjectDataScope[],
+  source: AssistantDataChangeSource,
+  toolId?: string,
+) => {
+  if (scopes.length === 0) return
+  emitProjectDataChanged({
+    projectId,
+    scopes,
+    ...(toolId ? { toolId } : {}),
+    source,
+  })
+  // 兼容既有只监听 pms:todo-changed 的待办面板。
+  if (scopes.includes("todo")) {
+    window.dispatchEvent(new Event(TODO_CHANGED_EVENT))
+  }
+}
 
 type ProjectAssistantProps = {
   currentProjectId: string | null
@@ -259,6 +300,7 @@ const formatDuration = (value?: number) => {
 
 const traceEventIcon = (phase: AssistantTraceEvent["phase"], className?: string) => {
   if (phase === "UNDERSTAND") return <BrainCircuit className={className} />
+  if (phase === "THINK") return <BrainCircuit className={className} />
   if (phase === "OBSERVE") return <Database className={className} />
   if (phase === "PLAN") return <ListChecks className={className} />
   if (phase === "VALIDATE" || phase === "VERIFY") return <ShieldCheck className={className} />
@@ -274,8 +316,10 @@ const AssistantTraceEventList = ({
   live?: boolean
 }) => (
   <div className="space-y-0.5">
-    {events.map((event, index) => (
-      <div key={event.id} className="relative flex gap-2 py-1.5">
+    {events.map((event, index) => {
+      const toolLabel = event.toolId || event.toolName
+      return (
+      <div key={`${event.id}-${index}`} className="relative flex gap-2 py-1.5">
         {index < events.length - 1 && <span className="absolute top-6 bottom-[-6px] left-[7px] w-px bg-border/70" />}
         <span className={cn(
           "relative z-[1] mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full bg-background",
@@ -285,8 +329,8 @@ const AssistantTraceEventList = ({
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-1.5">
-            <span className="truncate font-medium text-foreground">{event.title}</span>
-            {event.toolId && <code className="shrink-0 rounded bg-muted/65 px-1 py-0.5 font-mono text-[9px] text-muted-foreground">{event.toolId}</code>}
+            <span className="truncate font-medium text-foreground">{event.title || event.label}</span>
+            {toolLabel && <code className="shrink-0 rounded bg-muted/65 px-1 py-0.5 font-mono text-[9px] text-muted-foreground">{toolLabel}</code>}
           </div>
           <div className="mt-0.5 break-words text-muted-foreground">{event.summary}</div>
           {event.details?.length ? (
@@ -300,7 +344,8 @@ const AssistantTraceEventList = ({
           ) : null}
         </div>
       </div>
-    ))}
+      )
+    })}
   </div>
 )
 
@@ -568,6 +613,7 @@ export function ProjectAssistant({
   useEffect(() => {
     if (!open) return
     const handleEscape = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if (event.key === "Escape") setOpen(false)
     }
     const handleOutside = (event: PointerEvent) => {
@@ -768,6 +814,8 @@ export function ProjectAssistant({
       ])
       setSuggestions(Array.isArray(result.suggestions) ? result.suggestions : [])
       setAttachments([])
+      const autoScopes = collectSucceededActionScopes(result.assistantMessage?.blocks)
+      emitAssistantDataChanged(currentProjectId, autoScopes, "assistant-auto")
     } catch (error) {
       if (controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) return
       setMessages((current) => [...current, {
@@ -870,8 +918,13 @@ export function ProjectAssistant({
       updateActionBlock(completedAction, nextAction)
       const message = result.action.result?.message || (command === "cancel" ? "操作已取消" : "操作已执行")
       notify(message, command === "cancel" ? "info" : "success")
-      if (["todo.create", "todo.create.batch", "todo.complete", "todo.delete"].includes(result.action.toolId) && result.action.status === "SUCCEEDED") {
-        window.dispatchEvent(new Event(TODO_CHANGED_EVENT))
+      if (result.action.status === "SUCCEEDED") {
+        emitAssistantDataChanged(
+          currentProjectId,
+          scopesForAssistantTool(result.action.toolId),
+          "assistant-confirm",
+          result.action.toolId,
+        )
       }
       if (result.action.result?.downloadUrl) {
         await downloadActionResult(result.action.result.downloadUrl, result.action.result.fileName)
@@ -895,6 +948,7 @@ export function ProjectAssistant({
   }
 
   const handleComposerKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (isImeComposing(event)) return
     if (event.key !== "Enter" || event.shiftKey) return
     event.preventDefault()
     void sendMessage()

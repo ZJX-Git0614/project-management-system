@@ -4,8 +4,10 @@ export async function register() {
     if (process.env.PMS_PRIMARY_WORKER === "0") return;
     const { startSystemBackupScheduler } = await import("@/lib/system-backup-scheduler");
     const { startApprovalScheduler } = await import("@/lib/approval-scheduler");
+    const { startAssistantCleanupScheduler } = await import("@/lib/assistant-cleanup-scheduler");
     startSystemBackupScheduler();
     startApprovalScheduler();
+    startAssistantCleanupScheduler();
   }
 }
 

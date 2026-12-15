@@ -10,9 +10,12 @@ import {
   getAssistantToolDefinition,
   loadAssistantRuntimeConfig,
   validateAssistantToolArgs,
+  validateAssistantToolArgsDetailed,
   type AssistantRuntimeConfig,
 } from "@/lib/assistant-settings";
 import { prisma } from "@/lib/prisma";
+import { acquireProjectWriteLock } from "@/lib/pg-project-lock";
+import { hasProjectAccess } from "@/lib/project-access";
 import { findProjectMatters, replaceRiskMatterLinks } from "@/lib/project-associations";
 import { buildAssistantStoredName, getAssistantArtifactPath, getAssistantAttachmentPath } from "@/lib/assistant-artifact-storage";
 import { nextRiskCode, renumberRiskCodes } from "@/lib/risk-register-codes";
@@ -29,6 +32,7 @@ import {
   changeProjectGanttTaskHierarchy,
   deleteGanttTaskSubtrees,
   deleteGanttTasksAtOrBeyondDepth,
+  ganttTaskIdsAtOrBeyondDepth,
   getOrderedGanttTasks,
   getProjectGanttCalendarMode,
   refreshProjectGanttDerivedState,
@@ -100,6 +104,8 @@ export type AssistantActionView = {
   status: string;
   expiresAt: string;
   result?: Record<string, unknown>;
+  /** 结构化直通入口落库并校验后的完整 args（便于 Agent Loop / 执行层复用）。 */
+  args?: Record<string, unknown>;
   planId?: string;
   planStepId?: string;
 };
@@ -124,6 +130,7 @@ export const serializeAssistantAction = (action: AssistantActionRun): AssistantA
     status: action.status,
     expiresAt: action.expiresAt.toISOString(),
     result: action.resultJson && action.resultJson !== "{}" ? parseJson(action.resultJson) : undefined,
+    args: parseJson(action.argsJson),
     planId: action.planId || undefined,
     planStepId: action.planStepId || undefined,
   };
@@ -431,6 +438,8 @@ const createProposal = async (params: {
   title: string;
   description: string;
   runtime: AssistantRuntimeConfig;
+  planId?: string;
+  planStepId?: string;
 }) => {
   const contract = getAssistantToolDefinition(params.toolId);
   if (!contract) throw new Error("不支持的 Agent 工具");
@@ -450,6 +459,8 @@ const createProposal = async (params: {
       previewJson: JSON.stringify({ title: params.title, description: params.description }),
       idempotencyKey: randomUUID(),
       expiresAt,
+      ...(params.planId ? { planId: params.planId } : {}),
+      ...(params.planStepId ? { planStepId: params.planStepId } : {}),
     },
   });
   return serializeAssistantAction(action);
@@ -1063,7 +1074,8 @@ export const proposeAssistantAction = async (params: {
         ...params,
         toolId: hierarchyToolId,
         riskLevel: "MEDIUM",
-        args: { taskIds: tasks.map((task) => task.id), direction: hierarchyIntent.direction },
+        // gantt.hierarchy.indent / outdent 的 args 契约只允许 taskIds；方向由 toolId 表达。
+        args: { taskIds: tasks.map((task) => task.id) },
         title: hierarchyIntent.direction === "OUTDENT" ? "上移任务层级" : "下移任务层级",
         description: `${tasks.map((task) => `${task.taskCode} ${task.taskName}`).join("、")}及其全部子任务将${hierarchyIntent.direction === "OUTDENT" ? "上移一个层级" : "下移到上一条同级任务下"}`,
       });
@@ -1240,6 +1252,930 @@ export const proposeAssistantAction = async (params: {
     }
   }
   return null;
+};
+
+export type ProposeAssistantActionFromArgsErrorCode =
+  | "RUNTIME_DISABLED"
+  | "PROJECT_ACCESS_DENIED"
+  | "TOOL_NOT_FOUND"
+  | "PERMISSION_DENIED"
+  | "TOOL_NOT_ENABLED"
+  | "INVALID_ARGS"
+  | "PRECONDITION_FAILED"
+  | "INTERNAL_ERROR";
+
+export type ProposeAssistantActionFromArgsResult =
+  | { ok: true; action: AssistantActionView }
+  | {
+      ok: false;
+      validationErrors: string[];
+      error: string;
+      errorCode: ProposeAssistantActionFromArgsErrorCode;
+    };
+
+type StructuredActionArgsResolution =
+  | { ok: true; args: Record<string, unknown>; title: string; description: string }
+  | { ok: false; validationErrors: string[]; errorCode: ProposeAssistantActionFromArgsErrorCode };
+
+const structuredArgsOk = (
+  args: Record<string, unknown>,
+  title: string,
+  description: string,
+): StructuredActionArgsResolution => ({ ok: true, args, title, description });
+
+const structuredArgsFail = (
+  validationErrors: string[] | string,
+  errorCode: ProposeAssistantActionFromArgsErrorCode = "PRECONDITION_FAILED",
+): StructuredActionArgsResolution => ({
+  ok: false,
+  validationErrors: Array.isArray(validationErrors) ? validationErrors : [validationErrors],
+  errorCode,
+});
+
+const argText = (value: unknown) => String(value ?? "").trim();
+const isIsoDateText = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value);
+
+/**
+ * 结构化 args 直通解析：仅做 DB 实体定位/归一化与预览生成，绝不从 message 或中文正则中抠参数。
+ * 所有会落库到 AssistantActionRun.argsJson 的字段都是 executeAssistantAction 可直接校验执行的结构。
+ */
+const resolveStructuredAssistantActionArgs = async (params: {
+  user: AuthenticatedUser;
+  projectId: string;
+  toolId: string;
+  args: Record<string, unknown>;
+  runtime: AssistantRuntimeConfig;
+}): Promise<StructuredActionArgsResolution> => {
+  const { user, projectId, toolId, args } = params;
+
+  if (toolId === "todo.create") {
+    const title = argText(args.title);
+    const targetPersonName = argText(args.targetPersonName);
+    if (!title || title.length > 200) return structuredArgsFail(["待办标题不能为空且不能超过 200 个字符"], "INVALID_ARGS");
+    if (!targetPersonName) return structuredArgsFail(["待办负责人 targetPersonName 不能为空"], "INVALID_ARGS");
+    return structuredArgsOk(
+      { title, targetPersonName },
+      "创建项目待办",
+      `为 ${targetPersonName} 创建待办「${title}」`,
+    );
+  }
+
+  if (toolId === "todo.complete") {
+    const todoId = argText(args.todoId);
+    const todo = await prisma.todoItem.findFirst({
+      where: { id: todoId, projectId, status: "OPEN" },
+      select: { id: true, title: true },
+    });
+    if (!todo) return structuredArgsFail(["待办不存在或已处理，请先确认 todoId"], "PRECONDITION_FAILED");
+    return structuredArgsOk({ todoId: todo.id }, "完成项目待办", `将待办「${todo.title}」标记为已完成`);
+  }
+
+  if (toolId === "todo.delete") {
+    const todoId = argText(args.todoId);
+    const todo = await prisma.todoItem.findFirst({
+      where: { id: todoId, projectId },
+      select: { id: true, title: true },
+    });
+    if (!todo) return structuredArgsFail(["待办不存在或已删除，请先确认 todoId"], "PRECONDITION_FAILED");
+    return structuredArgsOk({ todoId: todo.id }, "删除项目待办", `删除待办「${todo.title}」`);
+  }
+
+  if (toolId === "approval.project-status.request") {
+    const targetStatus = normalizeProjectStatus(args.targetStatus);
+    if (!targetStatus) return structuredArgsFail(["目标项目状态无效，targetStatus 必须为 DRAFT、IN_PROGRESS、COMPLETED 或 VOIDED"], "INVALID_ARGS");
+    const project = await prisma.project.findUnique({
+      where: { id: projectId },
+      select: { id: true, name: true, status: true },
+    });
+    if (!project) return structuredArgsFail(["项目不存在"], "PRECONDITION_FAILED");
+    try {
+      assertProjectStatusTransition(project.status, targetStatus);
+    } catch (error) {
+      return structuredArgsFail([error instanceof Error ? error.message : "项目状态流转不合法"], "PRECONDITION_FAILED");
+    }
+    const permission = projectStatusActionPermission(project.status, targetStatus);
+    if (!(await userHasPermission(user, permission))) {
+      return structuredArgsFail(["当前账号没有申请该项目状态变更的权限"], "PERMISSION_DENIED");
+    }
+    return structuredArgsOk(
+      { targetStatus },
+      "申请项目状态变更",
+      `申请将项目“${project.name}”从“${PROJECT_STATUS_LABEL[project.status as ProjectStatus] ?? project.status}”变更为“${PROJECT_STATUS_LABEL[targetStatus] ?? targetStatus}”；审批通过后才会更新项目状态`,
+    );
+  }
+
+  if (toolId === "approval.wbs-baseline.request") {
+    const [project, taskCount] = await Promise.all([
+      prisma.project.findUnique({
+        where: { id: projectId },
+        select: { name: true, status: true, ganttRevision: true },
+      }),
+      prisma.projectGanttTask.count({ where: { projectId } }),
+    ]);
+    if (!project) return structuredArgsFail(["项目不存在"], "PRECONDITION_FAILED");
+    if (taskCount === 0) return structuredArgsFail(["当前项目还没有甘特任务，无法申请发布 WBS 基线"], "PRECONDITION_FAILED");
+    if ([ProjectStatus.COMPLETED, ProjectStatus.VOIDED].includes(project.status as ProjectStatus)) {
+      return structuredArgsFail(["已完成或已作废项目不能发布新的 WBS 基线"], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      {},
+      "申请发布 WBS 基线",
+      `申请发布项目“${project.name}”当前第 ${project.ganttRevision} 版 WBS 基线，共 ${taskCount} 条任务；审批通过后固化当前计划数据`,
+    );
+  }
+
+  if (toolId === "approval.process") {
+    const action = normalizeApprovalAction(args.action);
+    if (!action) return structuredArgsFail(["审批动作无效：action 必须为 approve、reject 或 return"], "INVALID_ARGS");
+    const comment = argText(args.comment);
+    if (action !== "approve" && !comment) {
+      return structuredArgsFail(["拒绝或退回审批时必须填写原因 comment"], "INVALID_ARGS");
+    }
+    const instanceId = argText(args.instanceId);
+    const approvalQuery = argText(args.approvalQuery);
+    const pendingForUserWhere = {
+      projectId,
+      status: "PENDING",
+      nodes: {
+        some: {
+          status: "PENDING",
+          assignments: { some: { accountId: user.userId, status: "PENDING" } },
+        },
+      },
+    };
+    let matches: Array<{ id: string; title: string }> = [];
+    if (instanceId) {
+      matches = await prisma.approvalWorkflowInstance.findMany({
+        where: { ...pendingForUserWhere, id: instanceId },
+        orderBy: { requestedAt: "desc" },
+        take: 2,
+        select: { id: true, title: true },
+      });
+      if (matches.length !== 1) {
+        return structuredArgsFail(["未找到当前账号可处理的待审批实例，请确认 instanceId 或先查询本人待审批列表"], "PRECONDITION_FAILED");
+      }
+    } else {
+      matches = await prisma.approvalWorkflowInstance.findMany({
+        where: {
+          ...pendingForUserWhere,
+          ...(approvalQuery
+            ? {
+                OR: [
+                  { title: { contains: approvalQuery, mode: "insensitive" as const } },
+                  { summary: { contains: approvalQuery, mode: "insensitive" as const } },
+                ],
+              }
+            : {}),
+        },
+        orderBy: { requestedAt: "desc" },
+        take: 3,
+        select: { id: true, title: true },
+      });
+      if (matches.length === 0) {
+        return structuredArgsFail([
+          approvalQuery
+            ? `当前账号在当前项目中未找到匹配「${approvalQuery}」的待审批实例`
+            : "当前账号在当前项目中没有待处理的审批实例",
+        ], "PRECONDITION_FAILED");
+      }
+      if (matches.length > 1) {
+        return structuredArgsFail([
+          `匹配到 ${matches.length} 个待审批实例，请提供 instanceId 或更精确的 approvalQuery：${matches.map((item) => `${item.title}（${item.id}）`).join("；")}`,
+        ], "PRECONDITION_FAILED");
+      }
+    }
+    const target = matches[0];
+    const actionLabel = action === "approve" ? "同意" : action === "reject" ? "拒绝" : "退回";
+    return structuredArgsOk(
+      { action, instanceId: target.id, ...(comment ? { comment } : {}) },
+      `${actionLabel}本人待审批流程`,
+      `${actionLabel}审批“${target.title}”${comment ? `，意见：${comment}` : ""}；执行时会再次校验审批节点和审批人`,
+    );
+  }
+
+  if (toolId === "collaboration.message") {
+    const content = argText(args.content);
+    if (!content) return structuredArgsFail(["协同消息内容不能为空"], "INVALID_ARGS");
+    const threadId = argText(args.threadId);
+    const threadTitle = argText(args.threadTitle);
+    const matches = await prisma.collaborationThread.findMany({
+      where: {
+        projectId,
+        closedAt: null,
+        ...(threadId
+          ? { id: threadId }
+          : threadTitle
+            ? { title: { contains: threadTitle, mode: "insensitive" as const } }
+            : {}),
+        participants: { some: { accountId: user.userId } },
+      },
+      orderBy: { lastMessageAt: "desc" },
+      take: 3,
+      select: {
+        id: true,
+        title: true,
+        participants: { select: { accountId: true } },
+      },
+    });
+    if (matches.length === 0) {
+      return structuredArgsFail([
+        threadId
+          ? "未找到当前账号可访问的协同会话，请确认 threadId"
+          : "未找到当前账号可访问的未关闭协同会话，请提供 threadId 或 threadTitle",
+      ], "PRECONDITION_FAILED");
+    }
+    if (matches.length > 1) {
+      return structuredArgsFail([
+        `匹配到 ${matches.length} 个协同会话，请提供 threadId 或更精确的 threadTitle：${matches.map((item) => `${item.title}（${item.id}）`).join("；")}`,
+      ], "PRECONDITION_FAILED");
+    }
+    const thread = matches[0];
+    const participantIds = new Set(thread.participants.map((participant) => participant.accountId));
+    const requestedMentions = Array.isArray(args.mentionAccountIds)
+      ? Array.from(new Set(args.mentionAccountIds.map((value) => String(value || "").trim()).filter(Boolean)))
+      : [];
+    // 与 postCollaborationMessage 一致：只能 @ 会话参与人且不能 @ 自己。
+    const mentionAccountIds = requestedMentions.filter((accountId) => accountId !== user.userId && participantIds.has(accountId));
+    return structuredArgsOk(
+      {
+        threadId: thread.id,
+        content,
+        ...(mentionAccountIds.length > 0 ? { mentionAccountIds } : {}),
+      },
+      "发送项目协同消息",
+      `向协同会话“${thread.title}”发送：${content.slice(0, 160)}${content.length > 160 ? "…" : ""}`,
+    );
+  }
+
+  if (toolId === "gantt.task.create") {
+    const taskName = argText(args.taskName);
+    const startDate = argText(args.startDate);
+    const durationDays = Number(args.durationDays);
+    const parentTaskId = argText(args.parentTaskId);
+    if (!taskName || taskName.length > 100) return structuredArgsFail(["任务名称不能为空且不能超过 100 个字符"], "INVALID_ARGS");
+    if (!isIsoDateText(startDate)) return structuredArgsFail(["startDate 必须为 yyyy-MM-dd 格式"], "INVALID_ARGS");
+    if (!isValidGanttDurationDays(durationDays)) {
+      return structuredArgsFail(["工期 durationDays 必须为以 0.5 天为步长的非负数字"], "INVALID_ARGS");
+    }
+    if (typeof args.parentTaskId === "string" && !parentTaskId) {
+      return structuredArgsFail(["parentTaskId 不能为空白字符串；不需要父任务时请省略该字段"], "INVALID_ARGS");
+    }
+    const parent = parentTaskId
+      ? await prisma.projectGanttTask.findFirst({
+          where: { id: parentTaskId, projectId },
+          select: { id: true, taskCode: true, taskName: true },
+        })
+      : null;
+    if (parentTaskId && !parent) {
+      return structuredArgsFail(["父任务不存在或不属于当前项目，请先通过 read.gantt.tasks 获取正确 taskId"], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      {
+        taskName,
+        startDate,
+        durationDays,
+        ...(parent ? { parentTaskId: parent.id } : {}),
+      },
+      "新增甘特任务",
+      `新增任务「${taskName}」：计划开始 ${startDate}，工期 ${durationDays} 天${parent ? `，父任务为 ${parent.taskCode} ${parent.taskName}` : ""}；任务类别由层级自动生成`,
+    );
+  }
+
+  if (toolId === "gantt.task.update") {
+    const taskId = argText(args.taskId);
+    const taskName = typeof args.taskName === "string" ? args.taskName.trim() : undefined;
+    const taskDescription = typeof args.taskDescription === "string" ? args.taskDescription.trim() : undefined;
+    const remark = typeof args.remark === "string" ? args.remark.trim() : undefined;
+    if (taskName === undefined && taskDescription === undefined && remark === undefined) {
+      return structuredArgsFail(["请至少提供 taskName、taskDescription 或 remark 之一"], "INVALID_ARGS");
+    }
+    if (taskName !== undefined && !taskName) {
+      return structuredArgsFail(["taskName 不能为空；如不修改名称请省略该字段"], "INVALID_ARGS");
+    }
+    const task = await prisma.projectGanttTask.findFirst({
+      where: { id: taskId, projectId },
+      select: { id: true, taskCode: true, taskName: true },
+    });
+    if (!task) {
+      return structuredArgsFail(["任务不存在或不属于当前项目，请先通过 read.gantt.tasks 获取正确 taskId"], "PRECONDITION_FAILED");
+    }
+    const resolvedArgs: Record<string, unknown> = {
+      taskId: task.id,
+      ...(taskName !== undefined ? { taskName } : {}),
+      ...(taskDescription !== undefined ? { taskDescription } : {}),
+      ...(remark !== undefined ? { remark } : {}),
+    };
+    const fieldLabel = taskName !== undefined ? "名称" : taskDescription !== undefined ? "任务描述" : "备注";
+    return structuredArgsOk(resolvedArgs, "修改甘特任务", `更新 ${task.taskCode} ${task.taskName} 的${fieldLabel}`);
+  }
+
+  if (toolId === "gantt.task.delete") {
+    const taskIds = Array.from(new Set((args.taskIds as string[]).map((value) => String(value || "").trim()).filter(Boolean)));
+    if (taskIds.length === 0) return structuredArgsFail(["没有可删除的甘特任务"], "INVALID_ARGS");
+    const tasks = await prisma.projectGanttTask.findMany({
+      where: { projectId, id: { in: taskIds } },
+      select: { id: true, taskCode: true, taskName: true },
+    });
+    const taskById = new Map(tasks.map((task) => [task.id, task]));
+    const missing = taskIds.filter((taskId) => !taskById.has(taskId));
+    if (missing.length > 0) {
+      return structuredArgsFail([`部分任务不存在或不属于当前项目：${missing.join("、")}`], "PRECONDITION_FAILED");
+    }
+    const ordered = taskIds.map((taskId) => taskById.get(taskId)!);
+    return structuredArgsOk(
+      { taskIds: ordered.map((task) => task.id) },
+      "删除甘特任务",
+      `删除 ${ordered.map((task) => `${task.taskCode} ${task.taskName}`).join("、")} 及其全部子任务，并重新编号`,
+    );
+  }
+
+  if (toolId === "gantt.depth.prune") {
+    const minimumDepth = Number(args.minimumDepth);
+    if (!Number.isInteger(minimumDepth) || minimumDepth < 1 || minimumDepth > 20) {
+      return structuredArgsFail(["minimumDepth 必须为 1-20 的整数"], "INVALID_ARGS");
+    }
+    const tasks = await prisma.projectGanttTask.findMany({
+      where: { projectId },
+      orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
+      select: { id: true, parentId: true },
+    });
+    if (tasks.length === 0) return structuredArgsFail(["当前项目没有甘特任务，无法按层级清理"], "PRECONDITION_FAILED");
+    const matchedCount = ganttTaskIdsAtOrBeyondDepth(tasks, minimumDepth).length;
+    if (matchedCount === 0) {
+      return structuredArgsFail([`当前项目没有第 ${minimumDepth} 层及更深的甘特任务，无需清理`], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { minimumDepth },
+      "按层级清理甘特任务",
+      `删除当前项目第 ${minimumDepth} 层及更深的 ${matchedCount} 条甘特任务；第 ${Math.max(0, minimumDepth - 1)} 层及更高层级会保留，并重新编号`,
+    );
+  }
+
+  if (toolId === "gantt.progress.update") {
+    const taskId = argText(args.taskId);
+    const progress = Number(args.progress);
+    if (!Number.isFinite(progress) || progress < 0 || progress > 100) {
+      return structuredArgsFail(["任务进度 progress 应为 0-100 的数字"], "INVALID_ARGS");
+    }
+    const task = await prisma.projectGanttTask.findFirst({
+      where: { id: taskId, projectId },
+      select: { id: true, taskCode: true, taskName: true, progress: true },
+    });
+    if (!task) {
+      return structuredArgsFail(["任务不存在或不属于当前项目，请先通过 read.gantt.tasks 获取正确 taskId"], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { taskId: task.id, progress },
+      "更新任务进度",
+      `${task.taskCode} ${task.taskName}：${task.progress}% → ${progress}%`,
+    );
+  }
+
+  if (toolId === "gantt.resource.optimize") {
+    const candidateKind = normalizeResourceScheduleCandidateKind(args.candidateKind);
+    if (!candidateKind) return structuredArgsFail(["candidateKind 仅支持 FORMAL"], "INVALID_ARGS");
+    const revision = Number(args.revision);
+    const snapshotHash = argText(args.snapshotHash);
+    if (!Number.isInteger(revision) || revision < 0) {
+      return structuredArgsFail(["revision 必须为非负整数，来自 read.schedule.analysis 返回的 revision"], "INVALID_ARGS");
+    }
+    if (!snapshotHash) {
+      return structuredArgsFail(["snapshotHash 不能为空，请先调用 read.schedule.analysis 获取最新排期快照哈希"], "INVALID_ARGS");
+    }
+    const { context, result } = await resourceScheduleAnalysis(projectId);
+    const candidate = result.candidates.find((item) => item.kind === candidateKind);
+    if (!candidate) return structuredArgsFail(["当前项目暂无可应用的正式自动排期方案"], "PRECONDITION_FAILED");
+    const currentRevision = context.currentProject.ganttRevision;
+    if (revision !== currentRevision || snapshotHash !== result.snapshotHash) {
+      return structuredArgsFail([
+        `自动排期预览已过期（revision 或 snapshotHash 与当前项目不一致，当前 revision=${currentRevision}、snapshotHash=${result.snapshotHash}）；请重新调用 read.schedule.analysis 获取最新版本与快照哈希后重试`,
+      ], "PRECONDITION_FAILED");
+    }
+    const remainingText = candidate.remainingConflicts.length > 0
+      ? `，应用后仍有 ${candidate.remainingConflicts.length} 组受固定日期、进行中任务或跨项目占用限制的冲突`
+      : "，应用后当前检测范围内不再存在资源时间冲突";
+    return structuredArgsOk(
+      { candidateKind, revision: currentRevision, snapshotHash: result.snapshotHash },
+      "应用正式自动排期",
+      `将按 T0、FS 紧前关系、日历、负责人容量和硬边界计算并调整 ${candidate.changes.length} 个未开始叶子任务，累计移动 ${candidate.metrics.totalShiftDays} 天，预计完成日期 ${candidate.metrics.completionDate || "未确定"}${remainingText}；确认时会再次校验 WBS 版本，过期方案不会写入`,
+    );
+  }
+
+  if (toolId === "gantt.parent.wrap") {
+    const taskName = argText(args.taskName);
+    if (!taskName || taskName.length > 100) return structuredArgsFail(["父任务名称不能为空且不能超过 100 个字符"], "INVALID_ARGS");
+    const requestedIds = Array.from(new Set((args.childTaskIds as string[]).map((value) => String(value || "").trim()).filter(Boolean)));
+    const rootTasks = await prisma.projectGanttTask.findMany({
+      where: { projectId, parentId: null },
+      orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }, { id: "asc" }],
+      select: { id: true, taskCode: true, taskName: true },
+    });
+    if (rootTasks.length === 0) return structuredArgsFail(["当前项目没有一级甘特任务，无法创建任务总父级"], "PRECONDITION_FAILED");
+    const rootIdSet = new Set(rootTasks.map((task) => task.id));
+    const requestedSet = new Set(requestedIds);
+    const exactMatch = rootTasks.length === requestedSet.size && requestedIds.every((taskId) => rootIdSet.has(taskId));
+    if (!exactMatch) {
+      return structuredArgsFail([
+        `childTaskIds 必须与当前全部一级任务 ID 完全一致；请先调用 read.gantt.tasks（status=ALL）获取最新一级任务 ID。当前一级任务：${rootTasks.map((task) => `${task.taskCode || task.id}（${task.id}）`).join("、")}`,
+      ], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { taskName, childTaskIds: rootTasks.map((task) => task.id) },
+      "创建任务总父级",
+      `创建一级父任务「${taskName}」，并将当前 ${rootTasks.length} 个一级任务及其全部子任务纳入其下`,
+    );
+  }
+
+  if (toolId === "gantt.hierarchy.outdent" || toolId === "gantt.hierarchy.indent") {
+    const direction = toolId === "gantt.hierarchy.outdent" ? "OUTDENT" : "INDENT";
+    const taskIds = Array.from(new Set((args.taskIds as string[]).map((value) => String(value || "").trim()).filter(Boolean)));
+    if (taskIds.length === 0) return structuredArgsFail(["没有可调整层级的任务"], "INVALID_ARGS");
+    const tasks = await prisma.projectGanttTask.findMany({
+      where: { projectId, id: { in: taskIds } },
+      orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
+      select: { id: true, taskCode: true, taskName: true },
+    });
+    const foundIds = new Set(tasks.map((task) => task.id));
+    const missing = taskIds.filter((taskId) => !foundIds.has(taskId));
+    if (missing.length > 0) {
+      return structuredArgsFail([`部分任务不存在或不属于当前项目：${missing.join("、")}`], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { taskIds: tasks.map((task) => task.id) },
+      direction === "OUTDENT" ? "上移任务层级" : "下移任务层级",
+      `${tasks.map((task) => `${task.taskCode} ${task.taskName}`).join("、")}及其全部子任务将${direction === "OUTDENT" ? "上移一个层级" : "下移到上一条同级任务下"}`,
+    );
+  }
+
+  if (toolId === "weekly.status.update") {
+    const weeklyItemId = argText(args.weeklyItemId);
+    const progress = Number(args.progress);
+    if (!Number.isInteger(progress) || progress < 0 || progress > 100) {
+      return structuredArgsFail(["事项进度 progress 应为 0-100 的整数"], "INVALID_ARGS");
+    }
+    const item = await prisma.weeklyItem.findFirst({
+      where: { id: weeklyItemId, projectId },
+      select: { id: true, matterCode: true, title: true, progress: true },
+    });
+    if (!item) {
+      return structuredArgsFail(["事项不存在或不属于当前项目，请先通过 read.matters.query 获取正确 weeklyItemId"], "PRECONDITION_FAILED");
+    }
+    const currentStatus = itemStatusFromProgress(item.progress);
+    const nextStatus = itemStatusFromProgress(progress);
+    return structuredArgsOk(
+      { weeklyItemId: item.id, progress },
+      "更新项目事项",
+      `${item.matterCode} ${item.title}：${weeklyStatusLabel[currentStatus]} / ${item.progress}% → ${weeklyStatusLabel[nextStatus]} / ${progress}%`,
+    );
+  }
+
+  if (toolId === "weekly.item.create") {
+    const title = argText(args.title);
+    const owner = argText(args.owner);
+    const description = typeof args.description === "string" ? args.description.trim() : "";
+    if (!title || title.length > 200) return structuredArgsFail(["事项名称不能为空且不能超过 200 个字符"], "INVALID_ARGS");
+    if (!owner || owner.length > 100) return structuredArgsFail(["事项负责人不能为空且不能超过 100 个字符"], "INVALID_ARGS");
+    const ownerMember = await prisma.projectMember.findFirst({
+      where: { projectId, personName: owner },
+      select: { id: true },
+    });
+    if (!ownerMember) {
+      return structuredArgsFail([
+        `负责人「${owner}」不是当前项目组成员；请先调用 read.members.and_docs（scope=members）确认成员姓名`,
+      ], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { title, owner, ...(description ? { description } : {}) },
+      "新增项目事项",
+      `创建事项「${title}」，负责人 ${owner}`,
+    );
+  }
+
+  if (toolId === "weekly.item.delete") {
+    const weeklyItemId = argText(args.weeklyItemId);
+    const item = await prisma.weeklyItem.findFirst({
+      where: { id: weeklyItemId, projectId },
+      select: { id: true, matterCode: true, title: true },
+    });
+    if (!item) {
+      return structuredArgsFail(["事项不存在或已删除，请先通过 read.matters.query 确认 weeklyItemId"], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { weeklyItemId: item.id },
+      "删除项目事项",
+      `删除 ${item.matterCode} ${item.title}，其余事项将按当前排序重新编号`,
+    );
+  }
+
+  if (toolId === "risk.create") {
+    const riskName = argText(args.riskName);
+    if (!riskName || riskName.length > 200) return structuredArgsFail(["风险名称不能为空且不能超过 200 个字符"], "INVALID_ARGS");
+    return structuredArgsOk(
+      { riskName },
+      "登记项目风险",
+      `创建风险「${riskName}」，其余字段保持系统默认并可在风险登记册继续完善`,
+    );
+  }
+
+  if (toolId === "risk.create.batch") {
+    const drafts = normalizeAssistantRiskDrafts(args.risks);
+    if (drafts.length === 0) {
+      return structuredArgsFail(["risks 中没有可登记的有效风险（每条至少需要非空的 riskName）"], "INVALID_ARGS");
+    }
+    const names = drafts.slice(0, 5).map((risk) => risk.riskName).join("、");
+    return structuredArgsOk(
+      { risks: drafts },
+      `登记 ${drafts.length} 条项目风险`,
+      `${names}${drafts.length > 5 ? ` 等 ${drafts.length} 条风险` : ""}；同名风险不会重复创建`,
+    );
+  }
+
+  if (toolId === "risk.status.update") {
+    const riskId = argText(args.riskId);
+    const status = argText(args.status);
+    if (!riskStatuses.includes(status as (typeof riskStatuses)[number])) {
+      return structuredArgsFail(["风险状态无效，status 必须为 识别中、跟踪中、处理中 或 已关闭"], "INVALID_ARGS");
+    }
+    const risk = await prisma.riskRegisterItem.findFirst({
+      where: { id: riskId, projectId },
+      select: { id: true, riskCode: true, riskName: true, status: true },
+    });
+    if (!risk) {
+      return structuredArgsFail(["风险不存在或不属于当前项目，请先通过 read.risks.query 获取正确 riskId"], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { riskId: risk.id, status },
+      "更新风险状态",
+      `${risk.riskCode} ${risk.riskName}：${risk.status} → ${status}`,
+    );
+  }
+
+  if (toolId === "risk.delete") {
+    const riskId = argText(args.riskId);
+    const risk = await prisma.riskRegisterItem.findFirst({
+      where: { id: riskId, projectId },
+      select: { id: true, riskCode: true, riskName: true },
+    });
+    if (!risk) {
+      return structuredArgsFail(["风险不存在或已删除，请先通过 read.risks.query 确认 riskId"], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { riskId: risk.id },
+      "删除项目风险",
+      `删除 ${risk.riskCode} ${risk.riskName}，其余风险将按当前排序重新编号`,
+    );
+  }
+
+  if (toolId === "project.export") {
+    const exportIntent = normalizeAssistantProjectExportIntent(args);
+    if (!exportIntent) {
+      return structuredArgsFail([
+        "导出条件不合法或与导出对象不匹配：exportType 必须为 gantt/weekly/risk/budget，且筛选字段必须与导出对象匹配（如 weeklyPriority 仅用于 weekly、includeVisualization 仅用于 budget）",
+      ], "INVALID_ARGS");
+    }
+    const label = { gantt: "任务进度", weekly: "项目事项", risk: "风险登记册", budget: "项目预算" }[exportIntent.exportType];
+    const filters = describeAssistantExportFilters(exportIntent);
+    const matchedRowCount = await countAssistantProjectExportRows(projectId, exportIntent);
+    const format = exportIntent.exportType === "gantt" || exportIntent.exportType === "budget" ? "Excel 工作簿" : "CSV 文件";
+    return structuredArgsOk(
+      { ...exportIntent },
+      `导出${label}`,
+      `生成当前项目的${label}${format}${filters.length > 0 ? `，仅包含${filters.join("、")}` : ""}；当前命中 ${matchedRowCount} 条记录`,
+    );
+  }
+
+  if (toolId === "project.report.generate") {
+    const title = argText(args.title);
+    const instructions = argText(args.instructions);
+    const domains = Array.isArray(args.domains)
+      ? Array.from(new Set(args.domains.map((value) => String(value || "").trim()).filter(Boolean)))
+      : [];
+    if (!title || title.length > 120) return structuredArgsFail(["报告标题不能为空且不能超过 120 个字符"], "INVALID_ARGS");
+    if (!instructions || instructions.length > 2000) return structuredArgsFail(["报告要求 instructions 不能为空且不能超过 2000 个字符"], "INVALID_ARGS");
+    const intent = buildProjectAssistantQueryIntent(domains);
+    if (!intent) {
+      return structuredArgsFail([
+        `domains 中没有可识别的数据域：${domains.join("、") || "（空）"}；可用值如 TASK、SCHEDULE_ANALYSIS、EARNED_VALUE、MATTER、BUDGET、RISK、DOCUMENT、MEMBER、TODO、APPROVAL、COLLABORATION、OPERATION、PROJECT`,
+      ], "INVALID_ARGS");
+    }
+    return structuredArgsOk(
+      { title, instructions, domains: intent.domains },
+      `生成${title}`,
+      `读取当前账号已授权的${intent.label}数据，按要求分析并生成独立 Markdown 报告`,
+    );
+  }
+
+  if (toolId === "schedule.analysis.export") {
+    const analysisRunId = argText(args.analysisRunId);
+    const run = await prisma.scheduleAnalysisRun.findFirst({
+      where: { id: analysisRunId, projectId },
+      select: { id: true, sourceFileName: true },
+    });
+    if (!run) {
+      return structuredArgsFail(["计划分析记录不存在或不属于当前项目，请先通过 read.schedule.analysis 获取 latestAnalysisRun.id"], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { analysisRunId: run.id },
+      "导出计划分析",
+      `导出「${run.sourceFileName || "最新计划"}」的差异、冲突和影响链报告`,
+    );
+  }
+
+  if (toolId === "schedule.compare.file") {
+    const attachmentId = argText(args.attachmentId);
+    const statusDate = argText(args.statusDate);
+    if (!isIsoDateText(statusDate)) return structuredArgsFail(["statusDate 必须为 yyyy-MM-dd 格式"], "INVALID_ARGS");
+    const attachment = await prisma.assistantAttachment.findFirst({
+      where: { id: attachmentId, projectId, userId: user.userId, status: "READY" },
+      select: { id: true, originalName: true },
+    });
+    if (!attachment) {
+      return structuredArgsFail(["源附件不存在、尚未解析完成或不属于当前项目，请确认 attachmentId"], "PRECONDITION_FAILED");
+    }
+    const extension = extname(attachment.originalName || "").toLocaleLowerCase("en-US");
+    if (!SCHEDULE_IMPORT_EXTENSIONS.includes(extension as typeof SCHEDULE_IMPORT_EXTENSIONS[number])) {
+      return structuredArgsFail(["计划对比不支持该附件格式"], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { attachmentId: attachment.id, statusDate },
+      "对比上传计划与当前进度",
+      `解析「${attachment.originalName}」，与当前甘特任务对比并生成差异、冲突、干涉和影响链；不会修改当前计划`,
+    );
+  }
+
+  if (toolId === "schedule.import.preview") {
+    const attachmentId = argText(args.attachmentId);
+    const statusDate = argText(args.statusDate);
+    if (!isIsoDateText(statusDate)) return structuredArgsFail(["statusDate 必须为 yyyy-MM-dd 格式"], "INVALID_ARGS");
+    const hierarchyMode = args.hierarchyMode === "FLAT" ? "FLAT" : "AUTO";
+    const attachment = await prisma.assistantAttachment.findFirst({
+      where: { id: attachmentId, projectId, userId: user.userId, status: "READY" },
+      select: { id: true, originalName: true },
+    });
+    if (!attachment) {
+      return structuredArgsFail(["源附件不存在、尚未解析完成或不属于当前项目，请确认 attachmentId"], "PRECONDITION_FAILED");
+    }
+    const extension = extname(attachment.originalName || "").toLocaleLowerCase("en-US");
+    if (!SCHEDULE_IMPORT_EXTENSIONS.includes(extension as typeof SCHEDULE_IMPORT_EXTENSIONS[number])) {
+      return structuredArgsFail(["WBS 导入预览不支持该附件格式"], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { attachmentId: attachment.id, statusDate, hierarchyMode },
+      "生成 WBS 导入预览",
+      `解析「${attachment.originalName}」，生成层级、日期、工期、依赖、任务匹配和冲突预览；本步骤不会修改当前 WBS`,
+    );
+  }
+
+  if (toolId === "schedule.convert.file") {
+    const attachmentId = argText(args.attachmentId);
+    const attachment = await prisma.assistantAttachment.findFirst({
+      where: { id: attachmentId, projectId, userId: user.userId, status: "READY" },
+      select: { id: true, originalName: true },
+    });
+    if (!attachment) {
+      return structuredArgsFail(["源附件不存在、尚未解析完成或不属于当前项目，请确认 attachmentId"], "PRECONDITION_FAILED");
+    }
+    const extension = extname(attachment.originalName || "").toLocaleLowerCase("en-US");
+    if (!SCHEDULE_CONVERT_EXTENSIONS.includes(extension as typeof SCHEDULE_CONVERT_EXTENSIONS[number])) {
+      return structuredArgsFail(["单文件转换仅支持 MPP、Project XML 和系统 Excel"], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { attachmentId: attachment.id },
+      "转换进度计划文件",
+      `将「${attachment.originalName}」转换为系统可导入 Excel，并校验转换后的任务数量；不会直接写入项目进度`,
+    );
+  }
+
+  if (toolId === "schedule.merge.files") {
+    const requestedIds = Array.from(new Set((args.attachmentIds as string[]).map((value) => String(value || "").trim()).filter(Boolean)));
+    if (requestedIds.length < 2) return structuredArgsFail(["合并进度计划至少需要两个附件"], "INVALID_ARGS");
+    const attachments = await prisma.assistantAttachment.findMany({
+      where: { id: { in: requestedIds.slice(0, 5) }, projectId, userId: user.userId, status: "READY" },
+      select: { id: true, originalName: true },
+    });
+    const attachmentById = new Map(attachments.map((attachment) => [attachment.id, attachment]));
+    const ordered = requestedIds.slice(0, 5).map((id) => attachmentById.get(id)).filter((attachment): attachment is NonNullable<typeof attachment> => Boolean(attachment));
+    if (ordered.length !== requestedIds.slice(0, 5).length) {
+      return structuredArgsFail(["部分源附件不存在、尚未解析完成或不属于当前项目，请先确认 attachmentIds"], "PRECONDITION_FAILED");
+    }
+    const unsupported = ordered.filter((attachment) => (
+      !SCHEDULE_MERGE_EXTENSIONS.includes(extname(attachment.originalName).toLocaleLowerCase("en-US") as typeof SCHEDULE_MERGE_EXTENSIONS[number])
+    ));
+    if (unsupported.length > 0) {
+      return structuredArgsFail([`合并进度计划不支持以下附件格式：${unsupported.map((attachment) => attachment.originalName).join("、")}`], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { attachmentIds: ordered.map((attachment) => attachment.id) },
+      "合并进度计划文件",
+      `按原始顺序合并 ${ordered.length} 个文件（${ordered.map((attachment) => attachment.originalName).join("、")}），统一任务 ID 和依赖关系后生成可导入 Excel；不会直接写入项目进度`,
+    );
+  }
+
+  if (toolId === "document.revision.generate") {
+    const attachmentId = argText(args.attachmentId);
+    const instruction = argText(args.instruction);
+    if (!instruction || instruction.length > 2000) {
+      return structuredArgsFail(["修订要求 instruction 不能为空且不能超过 2000 个字符"], "INVALID_ARGS");
+    }
+    const tool = getAssistantToolDefinition("document.revision.generate")!;
+    const attachment = await prisma.assistantAttachment.findFirst({
+      where: { id: attachmentId, projectId, userId: user.userId, status: "READY" },
+      select: { id: true, originalName: true },
+    });
+    if (!attachment) {
+      return structuredArgsFail(["来源附件不存在、尚未解析完成或不属于当前项目，请确认 attachmentId"], "PRECONDITION_FAILED");
+    }
+    const extension = extname(attachment.originalName || "").toLocaleLowerCase("en-US");
+    if (!tool.attachments?.extensions.includes(extension)) {
+      return structuredArgsFail(["文档修订不支持该附件格式"], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { attachmentId: attachment.id, instruction },
+      "诊断并生成文档修订稿",
+      `读取「${attachment.originalName}」，在不编造事实的前提下梳理结构、细化内容并生成独立 Markdown 修订稿`,
+    );
+  }
+
+  if (toolId === "document.revision.save") {
+    const attachmentId = argText(args.attachmentId);
+    const content = argText(args.content);
+    const instruction = argText(args.instruction);
+    if (!content) return structuredArgsFail(["修订稿内容 content 不能为空"], "INVALID_ARGS");
+    if (!instruction) return structuredArgsFail(["修订要求 instruction 不能为空"], "INVALID_ARGS");
+    const attachment = await prisma.assistantAttachment.findFirst({
+      where: { id: attachmentId, projectId, userId: user.userId },
+      select: { id: true, originalName: true },
+    });
+    if (!attachment) {
+      return structuredArgsFail(["来源附件不存在或不属于当前项目，请确认 attachmentId"], "PRECONDITION_FAILED");
+    }
+    return structuredArgsOk(
+      { attachmentId: attachment.id, content, instruction },
+      "保存文档修订稿",
+      `将内容保存为「${attachment.originalName}」的独立 Markdown 修订稿`,
+    );
+  }
+
+  if (toolId === "risk.create.from-analysis") {
+    const analysisRunId = argText(args.analysisRunId);
+    const issue = args.issue as Record<string, unknown>;
+    const run = await prisma.scheduleAnalysisRun.findFirst({
+      where: { id: analysisRunId, projectId },
+      select: { id: true },
+    });
+    if (!run) {
+      return structuredArgsFail(["计划分析记录不存在或不属于当前项目，请先通过 read.schedule.analysis 获取 latestAnalysisRun.id"], "PRECONDITION_FAILED");
+    }
+    const message = argText(issue?.message);
+    if (!message) {
+      return structuredArgsFail(["issue 必须包含非空的 message 字段（请从 read.schedule.analysis 返回的 latestAnalysisRun.issues 或 liveIssues 中选择）"], "INVALID_ARGS");
+    }
+    const taskCodes = Array.isArray(issue.taskCodes) ? issue.taskCodes.map(String) : [];
+    return structuredArgsOk(
+      { analysisRunId: run.id, issue },
+      "从计划分析创建风险",
+      `${taskCodes.join("、") || "计划"}：${message}`,
+    );
+  }
+
+  if (toolId === "todo.create.batch") {
+    const analysisRunId = argText(args.analysisRunId);
+    const run = await prisma.scheduleAnalysisRun.findFirst({
+      where: { id: analysisRunId, projectId },
+      select: { id: true },
+    });
+    if (!run) {
+      return structuredArgsFail(["计划分析记录不存在或不属于当前项目，请先通过 read.schedule.analysis 获取 latestAnalysisRun.id"], "PRECONDITION_FAILED");
+    }
+    const rawItems = Array.isArray(args.items) ? args.items as Record<string, unknown>[] : [];
+    const items = rawItems.map((item, index) => {
+      const title = argText(item.title);
+      const detail = typeof item.detail === "string" ? item.detail.trim() : "";
+      return { index, title, detail };
+    });
+    const invalidItem = items.find((item) => !item.title || item.title.length > 200);
+    if (invalidItem) {
+      return structuredArgsFail([`items 第 ${invalidItem.index + 1} 项缺少有效的 title（不超过 200 字）`], "INVALID_ARGS");
+    }
+    const normalizedItems = items.map((item) => ({
+      title: item.title,
+      ...(item.detail ? { detail: item.detail.slice(0, 2000) } : {}),
+    }));
+    return structuredArgsOk(
+      { analysisRunId: run.id, items: normalizedItems },
+      "创建计划整改待办",
+      `从分析记录生成 ${normalizedItems.length} 条本人整改待办`,
+    );
+  }
+
+  return structuredArgsFail([`不支持的 Agent 工具：${toolId}`], "TOOL_NOT_FOUND");
+};
+
+/**
+ * P2.4 结构化直通入口：用强类型 args 直接生成操作提案并落库 AssistantActionRun(PROPOSED)。
+ *
+ * 校验顺序：项目访问 hasProjectAccess → 工具权限树 Key → runtime.agentEnabledToolIds 白名单
+ * → validateAssistantToolArgsDetailed 强类型校验 → DB 实体定位/归一化 → createProposal。
+ * 校验失败返回 `{ ok: false, validationErrors }`，绝不抛异常、不落库；成功返回 `{ ok: true, action }`。
+ * 本入口不读取 message，也不调用任何 parseCommandField/中文正则解析逻辑。
+ */
+export const proposeAssistantActionFromArgs = async (params: {
+  user: AuthenticatedUser;
+  projectId: string;
+  runtime: AssistantRuntimeConfig;
+  toolId: string;
+  args?: Record<string, unknown>;
+  reasonSummary?: string;
+  planStepId?: string;
+  planId?: string;
+}): Promise<ProposeAssistantActionFromArgsResult> => {
+  const fail = (
+    validationErrors: string[] | string,
+    errorCode: ProposeAssistantActionFromArgsErrorCode,
+  ): ProposeAssistantActionFromArgsResult => {
+    const errors = Array.isArray(validationErrors) ? validationErrors : [validationErrors];
+    return {
+      ok: false,
+      validationErrors: errors,
+      error: errors[0] ?? "操作提案校验失败",
+      errorCode,
+    };
+  };
+
+  if (!params.runtime?.agentEnabled) {
+    return fail(["当前未启用 Agent 操作能力，无法生成操作提案"], "RUNTIME_DISABLED");
+  }
+  const projectId = argText(params.projectId);
+  if (!projectId) return fail(["缺少项目编号 projectId"], "INVALID_ARGS");
+  if (!params.user?.userId) return fail(["缺少有效的当前用户信息"], "PROJECT_ACCESS_DENIED");
+  if (!(await hasProjectAccess(params.user, projectId))) {
+    return fail(["当前账号无权访问该项目"], "PROJECT_ACCESS_DENIED");
+  }
+  const tool = getAssistantToolDefinition(params.toolId);
+  if (!tool) return fail([`不支持的 Agent 工具：${params.toolId}`], "TOOL_NOT_FOUND");
+
+  const permissionChecks = await Promise.all(tool.permissions.map(async (permission) => ({
+    permission,
+    granted: await userHasPermission(params.user, permission),
+  })));
+  const missingPermissions = permissionChecks.filter((item) => !item.granted).map((item) => item.permission);
+  if (missingPermissions.length > 0) {
+    return fail([`当前账号缺少执行工具 ${tool.id} 所需的模块权限：${missingPermissions.join("、")}`], "PERMISSION_DENIED");
+  }
+
+  if (!params.runtime.agentEnabledToolIds.includes(tool.id)) {
+    return fail([`工具 ${tool.id} 未在当前 Agent 工具白名单中启用`], "TOOL_NOT_ENABLED");
+  }
+
+  const rawArgs = params.args === undefined || params.args === null ? {} : params.args;
+  if (typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+    return fail(["工具参数 args 必须是 JSON 对象"], "INVALID_ARGS");
+  }
+  const validation = validateAssistantToolArgsDetailed(tool.id, rawArgs);
+  if (!validation.ok) {
+    return fail(validation.errors, "INVALID_ARGS");
+  }
+
+  let resolved: StructuredActionArgsResolution;
+  try {
+    resolved = await resolveStructuredAssistantActionArgs({
+      user: params.user,
+      projectId,
+      toolId: tool.id,
+      args: rawArgs,
+      runtime: params.runtime,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "解析工具参数失败";
+    return fail([`解析工具参数失败：${message.slice(0, 300)}`], "INTERNAL_ERROR");
+  }
+  if (!resolved.ok) {
+    return fail(resolved.validationErrors, resolved.errorCode);
+  }
+
+  const reasonSummary = argText(params.reasonSummary);
+  const description = reasonSummary
+    ? `${resolved.description}（操作说明：${reasonSummary.slice(0, 200)}）`
+    : resolved.description;
+
+  try {
+    const view = await createProposal({
+      user: params.user,
+      projectId,
+      toolId: tool.id,
+      riskLevel: tool.riskLevel,
+      args: resolved.args,
+      title: resolved.title,
+      description,
+      runtime: params.runtime,
+      planId: argText(params.planId) || undefined,
+      planStepId: argText(params.planStepId) || undefined,
+    });
+    return { ok: true, action: { ...view, args: resolved.args } };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "创建操作提案失败";
+    return fail([message.slice(0, 300)], "INTERNAL_ERROR");
+  }
 };
 
 const completeScheduleArtifactAction = async (params: {
@@ -1888,12 +2824,14 @@ export const executeAssistantAction = async (action: AssistantActionRun, user: A
       select: { id: true },
     });
     if (!ownerMember) throw new Error("负责人必须是当前项目组成员");
-    const existing = await prisma.weeklyItem.findMany({
-      where: { projectId: action.projectId },
-      select: { id: true, matterCode: true, sortOrder: true, createdAt: true },
-    });
-    const lastSortOrder = existing.reduce((maximum, item) => Math.max(maximum, item.sortOrder), 0);
     const created = await prisma.$transaction(async (tx) => {
+      // P0.5：与事项写接口共用项目级事务咨询锁，并在锁内重算编号，避免并发生成重复 Matter 编号。
+      await acquireProjectWriteLock(tx, action.projectId, "weekly-item");
+      const existing = await tx.weeklyItem.findMany({
+        where: { projectId: action.projectId },
+        select: { id: true, matterCode: true, sortOrder: true, createdAt: true },
+      });
+      const lastSortOrder = existing.reduce((maximum, item) => Math.max(maximum, item.sortOrder), 0);
       const item = await tx.weeklyItem.create({
         data: {
           projectId: action.projectId,
@@ -1927,6 +2865,7 @@ export const executeAssistantAction = async (action: AssistantActionRun, user: A
     const current = await prisma.weeklyItem.findFirst({ where: { id: weeklyItemId, projectId: action.projectId } });
     if (!current) throw new Error("事项不存在或已删除");
     await prisma.$transaction(async (tx) => {
+      await acquireProjectWriteLock(tx, action.projectId, "weekly-item");
       await tx.riskRegisterItem.updateMany({
         where: { projectId: action.projectId, weeklyItemId },
         data: { weeklyItemId: null, linkedItemName: "" },
@@ -2541,9 +3480,14 @@ export const executeAssistantAction = async (action: AssistantActionRun, user: A
           select: { id: true },
         })
       : [];
-    const existing = await prisma.riskRegisterItem.findMany({ where: { projectId: action.projectId }, select: { id: true, riskCode: true, sortOrder: true, createdAt: true } });
-    const lastSortOrder = existing.reduce((max, item) => Math.max(max, item.sortOrder), 0);
     const created = await prisma.$transaction(async (tx) => {
+      // P0.5：风险写事务统一加项目级咨询锁，并在锁内重算风险编号，避免并发生成重复 Risk 编号。
+      await acquireProjectWriteLock(tx, action.projectId, "risk-register");
+      const lockedExisting = await tx.riskRegisterItem.findMany({
+        where: { projectId: action.projectId },
+        select: { id: true, riskCode: true, sortOrder: true, createdAt: true },
+      });
+      const lastSortOrder = lockedExisting.reduce((max, item) => Math.max(max, item.sortOrder), 0);
       const linkedMatters = await findProjectMatters(
         tx,
         action.projectId,
@@ -2553,7 +3497,7 @@ export const executeAssistantAction = async (action: AssistantActionRun, user: A
         data: {
           projectId: action.projectId,
           sortOrder: lastSortOrder + 1,
-          riskCode: nextRiskCode(existing),
+          riskCode: nextRiskCode(lockedExisting),
           ganttTaskId: null,
           weeklyItemId: null,
           riskName: String(issue.message || "计划分析冲突").slice(0, 200),
@@ -2577,40 +3521,41 @@ export const executeAssistantAction = async (action: AssistantActionRun, user: A
   if (action.toolId === "risk.create.batch") {
     const drafts = normalizeAssistantRiskDrafts(args.risks);
     if (drafts.length === 0) throw new Error("没有可登记的风险，请先提供风险清单或风险分析结果");
-    const existing = await prisma.riskRegisterItem.findMany({
-      where: { projectId: action.projectId },
-      select: { id: true, riskCode: true, riskName: true, sortOrder: true, createdAt: true },
-    });
     const nameKey = (value: string) => value.replace(/\s+/g, "").toLocaleLowerCase("zh-CN");
-    const existingByName = new Map(existing.map((risk) => [nameKey(risk.riskName), risk]));
-    const codeSources = [...existing];
-    let nextSortOrder = existing.reduce((max, item) => Math.max(max, item.sortOrder), 0);
-    const createdRows = drafts.flatMap((draft) => {
-      if (existingByName.has(nameKey(draft.riskName))) return [];
-      nextSortOrder += 1;
-      const id = randomUUID();
-      const riskCode = nextRiskCode(codeSources);
-      const row = {
-        id,
-        projectId: action.projectId,
-        sortOrder: nextSortOrder,
-        riskCode,
-        riskName: draft.riskName,
-        category: draft.category,
-        trigger: draft.trigger,
-        probability: draft.probability,
-        impact: draft.impact,
-        level: draft.level,
-        response: draft.response,
-        owner: draft.owner || user.displayName,
-        status: draft.status,
-        targetDate: draft.targetDate,
-      };
-      codeSources.push({ id, riskCode, riskName: draft.riskName, sortOrder: nextSortOrder, createdAt: new Date() });
-      existingByName.set(nameKey(draft.riskName), { ...row, createdAt: new Date() });
-      return [row];
-    });
-    await prisma.$transaction(async (tx) => {
+    const { createdRows, resolved } = await prisma.$transaction(async (tx) => {
+      await acquireProjectWriteLock(tx, action.projectId, "risk-register");
+      const existing = await tx.riskRegisterItem.findMany({
+        where: { projectId: action.projectId },
+        select: { id: true, riskCode: true, riskName: true, sortOrder: true, createdAt: true },
+      });
+      const existingByName = new Map(existing.map((risk) => [nameKey(risk.riskName), risk]));
+      const codeSources = [...existing];
+      let nextSortOrder = existing.reduce((max, item) => Math.max(max, item.sortOrder), 0);
+      const createdRows = drafts.flatMap((draft) => {
+        if (existingByName.has(nameKey(draft.riskName))) return [];
+        nextSortOrder += 1;
+        const id = randomUUID();
+        const riskCode = nextRiskCode(codeSources);
+        const row = {
+          id,
+          projectId: action.projectId,
+          sortOrder: nextSortOrder,
+          riskCode,
+          riskName: draft.riskName,
+          category: draft.category,
+          trigger: draft.trigger,
+          probability: draft.probability,
+          impact: draft.impact,
+          level: draft.level,
+          response: draft.response,
+          owner: draft.owner || user.displayName,
+          status: draft.status,
+          targetDate: draft.targetDate,
+        };
+        codeSources.push({ id, riskCode, riskName: draft.riskName, sortOrder: nextSortOrder, createdAt: new Date() });
+        existingByName.set(nameKey(draft.riskName), { ...row, createdAt: new Date() });
+        return [row];
+      });
       if (createdRows.length > 0) {
         await tx.riskRegisterItem.createMany({ data: createdRows });
         await tx.operationHistory.createMany({
@@ -2624,8 +3569,9 @@ export const executeAssistantAction = async (action: AssistantActionRun, user: A
           })),
         });
       }
+      const resolved = drafts.map((draft) => existingByName.get(nameKey(draft.riskName))!);
+      return { createdRows, resolved };
     });
-    const resolved = drafts.map((draft) => existingByName.get(nameKey(draft.riskName))!);
     const result = {
       message: `已处理 ${drafts.length} 条风险：新增 ${createdRows.length} 条，已存在 ${drafts.length - createdRows.length} 条`,
       requestedCount: drafts.length,
@@ -2646,12 +3592,13 @@ export const executeAssistantAction = async (action: AssistantActionRun, user: A
   if (action.toolId === "risk.create") {
     const riskName = String(args.riskName || "").trim();
     if (!riskName || riskName.length > 200) throw new Error("风险名称不能为空且不能超过 200 个字");
-    const existing = await prisma.riskRegisterItem.findMany({
-      where: { projectId: action.projectId },
-      select: { id: true, riskCode: true, sortOrder: true, createdAt: true },
-    });
-    const lastSortOrder = existing.reduce((max, item) => Math.max(max, item.sortOrder), 0);
     const created = await prisma.$transaction(async (tx) => {
+      await acquireProjectWriteLock(tx, action.projectId, "risk-register");
+      const existing = await tx.riskRegisterItem.findMany({
+        where: { projectId: action.projectId },
+        select: { id: true, riskCode: true, sortOrder: true, createdAt: true },
+      });
+      const lastSortOrder = existing.reduce((max, item) => Math.max(max, item.sortOrder), 0);
       const risk = await tx.riskRegisterItem.create({
         data: {
           projectId: action.projectId,
@@ -2710,6 +3657,7 @@ export const executeAssistantAction = async (action: AssistantActionRun, user: A
     const current = await prisma.riskRegisterItem.findFirst({ where: { id: riskId, projectId: action.projectId } });
     if (!current) throw new Error("风险不存在或已删除");
     await prisma.$transaction(async (tx) => {
+      await acquireProjectWriteLock(tx, action.projectId, "risk-register");
       await tx.riskRegisterItem.delete({ where: { id: riskId } });
       const remaining = await tx.riskRegisterItem.findMany({
         where: { projectId: action.projectId },

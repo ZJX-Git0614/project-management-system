@@ -73,10 +73,16 @@ export type AssistantGoalVerification = {
 
 export type AssistantPublicTraceEvent = {
   id: string;
-  phase: "UNDERSTAND" | "OBSERVE" | "PLAN" | "VALIDATE" | "EXECUTE" | "VERIFY" | "SYNTHESIZE";
+  phase: "UNDERSTAND" | "THINK" | "OBSERVE" | "PLAN" | "VALIDATE" | "EXECUTE" | "VERIFY" | "SYNTHESIZE";
   title: string;
   summary: string;
   status: "RUNNING" | "SUCCEEDED" | "FAILED";
+  /** P2.5：ReAct 事件可携带的说明标签（THINK 阶段为“分析请求与规划工具”）。 */
+  label?: string;
+  /** P2.5：Read/Write 工具名（THINK/OBSERVE/VALIDATE/EXECUTE 事件）。 */
+  toolName?: string;
+  /** P2.5：ReAct 推理轮次（从 1 开始）。 */
+  step?: number;
   toolId?: string;
   details?: Array<{ label: string; value: string }>;
 };

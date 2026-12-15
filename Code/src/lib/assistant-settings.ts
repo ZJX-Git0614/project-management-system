@@ -66,7 +66,41 @@ export type AssistantRuntimeConfig = {
   embeddingProvider: AssistantRuntimeProvider | null;
 };
 
-export type AssistantToolDefinition = {
+export type AssistantToolJsonSchemaProperty = {
+  type: "string" | "number" | "integer" | "boolean" | "array" | "object";
+  description?: string;
+  enum?: readonly string[];
+  items?: AssistantToolJsonSchemaProperty;
+  properties?: Record<string, AssistantToolJsonSchemaProperty>;
+  required?: readonly string[];
+  additionalProperties?: boolean;
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  minItems?: number;
+  maxItems?: number;
+};
+
+/** 下发给模型的标准 JSON Schema（OpenAI tools.function.parameters 形态）。 */
+export type AssistantToolJsonSchema = {
+  type: "object";
+  description?: string;
+  properties: Record<string, AssistantToolJsonSchemaProperty>;
+  required: string[];
+  additionalProperties: false;
+};
+
+export type AssistantOpenAIToolSchema = {
+  type: "function";
+  function: {
+    name: string;
+    description: string;
+    parameters: AssistantToolJsonSchema;
+  };
+};
+
+export type AssistantToolBaseDefinition = {
   id: string;
   version: number;
   label: string;
@@ -106,7 +140,15 @@ export type AssistantToolDefinition = {
   output?: "DATA" | "FILE" | "NAVIGATION";
 };
 
-export const ASSISTANT_TOOL_CATALOG: readonly AssistantToolDefinition[] = [
+export type AssistantToolDefinition = AssistantToolBaseDefinition & {
+  /**
+   * 标准 JSON Schema 参数定义，由 inputSchema + 中文说明生成。
+   * `inputSchema` 继续保留用于服务端强类型校验与旧调用方兼容。
+   */
+  parameters: AssistantToolJsonSchema;
+};
+
+const ASSISTANT_TOOL_BASE_CATALOG: readonly AssistantToolBaseDefinition[] = [
   { id: "todo.create", version: 1, label: "创建项目待办", description: "确认后为当前项目创建待办事项", riskLevel: "MEDIUM", permissions: [], inputSchema: { additionalProperties: false, properties: { title: { type: "string", required: true, minLength: 1, maxLength: 200 }, targetPersonName: { type: "string", required: true, minLength: 1, maxLength: 100 } } }, outputSchema: { kind: "NAVIGATION", required: ["message", "todoId"] }, idempotency: "KEYED_WRITE", retryPolicy: { maxAttempts: 1, retryableErrorCodes: [] }, verifier: "DATABASE_STATE" },
   { id: "todo.complete", version: 1, label: "完成项目待办", description: "按待办标题定位并确认完成", riskLevel: "MEDIUM", permissions: [], inputSchema: { additionalProperties: false, properties: { todoId: { type: "string", required: true, minLength: 1 } } }, outputSchema: { kind: "NAVIGATION", required: ["message", "todoId"] }, idempotency: "KEYED_WRITE", retryPolicy: { maxAttempts: 1, retryableErrorCodes: [] }, verifier: "DATABASE_STATE" },
   { id: "todo.delete", version: 1, label: "删除项目待办", description: "按待办标题定位并删除一条项目待办", riskLevel: "HIGH", permissions: [], inputSchema: { additionalProperties: false, properties: { todoId: { type: "string", required: true, minLength: 1 } } }, outputSchema: { kind: "NAVIGATION", required: ["message", "todoId"] }, idempotency: "NON_IDEMPOTENT", retryPolicy: { maxAttempts: 1, retryableErrorCodes: [] }, verifier: "DATABASE_STATE" },
@@ -171,11 +213,309 @@ export const ASSISTANT_TOOL_CATALOG: readonly AssistantToolDefinition[] = [
   { id: "todo.create.batch", version: 1, label: "批量创建整改待办", description: "将计划冲突处理建议转为本人待办", riskLevel: "MEDIUM", permissions: [], inputSchema: { additionalProperties: false, properties: { analysisRunId: { type: "string", required: true, minLength: 1 }, items: { type: "object[]", required: true, minItems: 1, maxItems: 50 } } }, outputSchema: { kind: "DATA", required: ["message", "todoIds"] }, idempotency: "KEYED_WRITE", retryPolicy: { maxAttempts: 1, retryableErrorCodes: [] }, verifier: "DATABASE_STATE" },
 ];
 
+/**
+ * 每个工具字段的中文说明。与 `ASSISTANT_TOOL_BASE_CATALOG` 的 inputSchema 字段一一对应，
+ * 生成标准 JSON Schema `parameters` 时写入 `description`，供模型准确填写结构化参数。
+ */
+const ASSISTANT_TOOL_FIELD_DESCRIPTIONS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  "todo.create": {
+    title: "待办标题，不超过 200 字",
+    targetPersonName: "待办负责人姓名（文本姓名，不是账号 ID）",
+  },
+  "todo.complete": {
+    todoId: "待办事项 ID（不是待办标题；先用项目待办或 Read Tool 确认具体待办）",
+  },
+  "todo.delete": {
+    todoId: "要删除的待办事项 ID（删除前必须确认具体待办）",
+  },
+  "approval.project-status.request": {
+    targetStatus: "申请变更后的目标项目状态：DRAFT 草稿 / IN_PROGRESS 进行中 / COMPLETED 已完成 / VOIDED 已作废",
+  },
+  "approval.wbs-baseline.request": {},
+  "approval.process": {
+    action: "审批动作：approve 同意 / reject 拒绝 / return 退回",
+    instanceId: "审批实例 ID；与 approvalQuery 至少提供一个，优先使用 ID",
+    approvalQuery: "审批标题或摘要关键词，用于唯一匹配本人待审批实例；与 instanceId 至少提供一个",
+    comment: "审批意见；reject 或 return 时必须填写拒绝/退回原因",
+  },
+  "collaboration.message": {
+    content: "要发送的协同消息正文，不超过 4000 字",
+    threadId: "协同会话 ID；与 threadTitle 至少提供一个",
+    threadTitle: "协同会话标题关键词，用于唯一匹配当前账号参与的未关闭会话",
+    mentionAccountIds: "要 @ 的会话参与人账号 ID 数组（可选；仅会话参与人有效）",
+  },
+  "gantt.task.create": {
+    taskName: "任务名称，不超过 100 字",
+    startDate: "计划开始日期，格式 yyyy-MM-dd",
+    durationDays: "工期（天），最小步长 0.5 天，范围 0-10000",
+    parentTaskId: "父任务 ID（可选；不传则创建为一级任务）",
+  },
+  "gantt.task.update": {
+    taskId: "要修改的甘特任务 ID（不是 Task 编号）",
+    taskName: "新任务名称（可选；taskName/taskDescription/remark 至少提供一个）",
+    taskDescription: "新任务描述（可选，不超过 2000 字）",
+    remark: "新备注（可选，不超过 2000 字）",
+  },
+  "gantt.task.delete": {
+    taskIds: "要删除的甘特任务 ID 数组（会同时删除全部子任务，删除前必须确认；不是 Task 编号）",
+  },
+  "gantt.depth.prune": {
+    minimumDepth: "起始清理层级，1-20 的整数；删除该层级及更深的全部甘特任务",
+  },
+  "gantt.progress.update": {
+    taskId: "要更新进度的甘特任务 ID（不是 Task 编号）",
+    progress: "新进度百分比，0-100",
+  },
+  "gantt.resource.optimize": {
+    candidateKind: "自动排期候选类型，当前仅支持 FORMAL",
+    revision: "调用 read.schedule.analysis 获取的最新 WBS 修订号 ganttRevision，用于乐观锁校验",
+    snapshotHash: "调用 read.schedule.analysis 获取的最新排期快照哈希，用于校验方案未过期",
+  },
+  "gantt.parent.wrap": {
+    taskName: "新建一级父任务的名称，不超过 100 字",
+    childTaskIds: "要纳入新父任务下的当前全部一级任务 ID（必须与 read.gantt.tasks 返回的全部一级任务 ID 完全一致）",
+  },
+  "gantt.hierarchy.outdent": {
+    taskIds: "要上移一个层级的任务 ID 数组（会同时移动其全部子任务）",
+  },
+  "gantt.hierarchy.indent": {
+    taskIds: "要下移一个层级的任务 ID 数组（会同时移动其全部子任务）",
+  },
+  "weekly.status.update": {
+    weeklyItemId: "事项 ID（不是 Matter 编号；先用 read.matters.query 获取）",
+    progress: "新进度整数百分比，0-100；状态会随进度自动变化",
+  },
+  "weekly.item.create": {
+    title: "事项名称，不超过 200 字",
+    owner: "事项负责人姓名，必须是当前项目组成员",
+    description: "事项描述（可选，不超过 2000 字）",
+  },
+  "weekly.item.delete": {
+    weeklyItemId: "要删除的事项 ID（不是 Matter 编号）",
+  },
+  "risk.create": {
+    riskName: "风险名称，不超过 200 字；仅用于用户明确给出单个具体风险的场景",
+  },
+  "risk.create.batch": {
+    risks: "风险草稿数组，1-50 条；每项至少包含 riskName（风险名称），可带 category/trigger/probability/impact/level/response/owner/status/targetDate",
+  },
+  "risk.status.update": {
+    riskId: "要更新状态的风险 ID（不是 Risk 编号；先用 read.risks.query 获取）",
+    status: "目标跟踪状态：识别中 / 跟踪中 / 处理中 / 已关闭",
+  },
+  "risk.delete": {
+    riskId: "要删除的风险 ID（不是 Risk 编号；删除前必须确认具体风险）",
+  },
+  "project.export": {
+    exportType: "导出对象：gantt 任务进度 / weekly 项目事项 / risk 风险登记册 / budget 项目预算",
+    taskDepths: "甘特任务层级数组，1-20 的整数，仅 exportType=gantt 时可用",
+    taskDepth: "兼容旧参数：单个甘特任务层级（1-20），新请求请使用 taskDepths",
+    taskProgress: "甘特任务进度筛选：NOT_STARTED 未开始 / IN_PROGRESS 进行中 / COMPLETED 已完成 / INCOMPLETE 未完成",
+    taskCategoryKeywords: "任务类别关键词数组，1-20 个，仅 exportType=gantt 时可用",
+    includeProgressReport: "是否附带进度总结报告，仅 exportType=gantt 时可用",
+    includeVisualization: "是否附带预算汇总与数据可视化，仅 exportType=budget 时可用",
+    weeklyPriority: "事项优先级筛选：LOW / NORMAL / HIGH / URGENT，仅 exportType=weekly 时可用",
+    weeklyStatus: "事项状态筛选：PENDING / IN_PROGRESS / DONE，仅 exportType=weekly 时可用",
+  },
+  "project.report.generate": {
+    title: "报告标题，不超过 120 字",
+    instructions: "报告分析要求与关注点，不超过 2000 字",
+    domains: "报告引用的数据域数组（1-12 个），如 TASK、SCHEDULE_ANALYSIS、EARNED_VALUE、MATTER、BUDGET、RISK、DOCUMENT、MEMBER、TODO、APPROVAL、COLLABORATION、OPERATION、PROJECT",
+  },
+  "schedule.analysis.export": {
+    analysisRunId: "计划分析记录 ID，先用 read.schedule.analysis 获取最新分析记录 ID",
+  },
+  "schedule.compare.file": {
+    attachmentId: "已上传并解析完成的进度计划附件 ID",
+    statusDate: "对比基准状态日期，格式 yyyy-MM-dd",
+  },
+  "schedule.import.preview": {
+    attachmentId: "已上传并解析完成的排期附件 ID",
+    statusDate: "状态日期，格式 yyyy-MM-dd",
+    hierarchyMode: "层级生成模式：AUTO 自动识别层级 / FLAT 扁平导入（不创建分类节点）",
+  },
+  "schedule.convert.file": {
+    attachmentId: "待转换的单个进度计划附件 ID（支持 MPP / Project XML / Excel）",
+  },
+  "schedule.merge.files": {
+    attachmentIds: "待合并的进度计划附件 ID 数组（2-5 个，按合并顺序）",
+  },
+  "document.revision.generate": {
+    attachmentId: "待梳理的文档附件 ID",
+    instruction: "修订要求与关注点，不超过 2000 字",
+  },
+  "document.revision.save": {
+    attachmentId: "来源附件 ID",
+    content: "要保存的修订稿 Markdown 正文",
+    instruction: "修订要求说明",
+  },
+  "risk.create.from-analysis": {
+    analysisRunId: "计划分析记录 ID，先用 read.schedule.analysis 获取",
+    issue: "从该分析记录中选定的冲突/问题对象，至少包含 message 字段",
+  },
+  "todo.create.batch": {
+    analysisRunId: "计划分析记录 ID，先用 read.schedule.analysis 获取",
+    items: "整改待办数组，1-50 条；每项包含 title（必填）与可选 detail",
+  },
+};
+
+const ASSISTANT_RISK_DRAFT_ITEM_SCHEMA: AssistantToolJsonSchemaProperty = {
+  type: "object",
+  description: "单条风险草稿；riskName 必填，其余字段可选并会自动归一化",
+  properties: {
+    riskName: { type: "string", description: "风险名称，不超过 200 字", minLength: 1, maxLength: 200 },
+    category: { type: "string", description: "风险类别，如 进度/成本/质量/技术/采购/合规/资源/综合" },
+    trigger: { type: "string", description: "触发条件或识别依据" },
+    probability: { type: "string", enum: ["高", "中", "低"], description: "发生概率" },
+    impact: { type: "string", enum: ["高", "中", "低"], description: "影响程度" },
+    level: { type: "string", enum: ["高", "中", "低"], description: "风险等级" },
+    response: { type: "string", description: "应对措施" },
+    owner: { type: "string", description: "责任人姓名" },
+    status: { type: "string", enum: ["识别中", "跟踪中", "处理中", "已关闭"], description: "跟踪状态" },
+    targetDate: { type: "string", description: "计划关闭日期，格式 yyyy-MM-dd" },
+  },
+  required: ["riskName"],
+  additionalProperties: false,
+};
+
+const ASSISTANT_TODO_BATCH_ITEM_SCHEMA: AssistantToolJsonSchemaProperty = {
+  type: "object",
+  description: "单条整改待办",
+  properties: {
+    title: { type: "string", description: "待办标题，不超过 200 字", minLength: 1, maxLength: 200 },
+    detail: { type: "string", description: "待办说明", maxLength: 2000 },
+  },
+  required: ["title"],
+  additionalProperties: false,
+};
+
+const ASSISTANT_SCHEDULE_ISSUE_SCHEMA: AssistantToolJsonSchemaProperty = {
+  type: "object",
+  description: "计划分析问题对象；至少包含 message（问题描述）",
+  properties: {
+    ruleId: { type: "string", description: "问题规则编号，如 SCHEDULE_PROGRESS_OVERDUE" },
+    severity: { type: "string", enum: ["INFO", "WARNING", "ERROR"], description: "严重级别" },
+    taskIds: { type: "array", items: { type: "string" }, description: "涉及任务 ID 数组" },
+    taskCodes: { type: "array", items: { type: "string" }, description: "涉及任务编号数组" },
+    message: { type: "string", description: "问题描述", minLength: 1 },
+    facts: { type: "object", description: "问题事实数据", additionalProperties: true },
+    expected: { type: "object", description: "期望条件", additionalProperties: true },
+    impactTaskIds: { type: "array", items: { type: "string" }, description: "受影响任务 ID 数组" },
+    suggestion: { type: "string", description: "处理建议" },
+  },
+  required: ["message"],
+  additionalProperties: true,
+};
+
+const ASSISTANT_TOOL_NESTED_ITEM_SCHEMAS: Readonly<Record<string, Readonly<Record<string, AssistantToolJsonSchemaProperty>>>> = {
+  "risk.create.batch": { risks: ASSISTANT_RISK_DRAFT_ITEM_SCHEMA },
+  "todo.create.batch": { items: ASSISTANT_TODO_BATCH_ITEM_SCHEMA },
+  "risk.create.from-analysis": { issue: ASSISTANT_SCHEDULE_ISSUE_SCHEMA },
+};
+
+const buildAssistantToolPropertySchema = (
+  toolId: string,
+  name: string,
+  field: AssistantToolBaseDefinition["inputSchema"]["properties"][string],
+): AssistantToolJsonSchemaProperty => {
+  const description = ASSISTANT_TOOL_FIELD_DESCRIPTIONS[toolId]?.[name] ?? `工具参数 ${name}`;
+  const limits = {
+    ...(field.enum ? { enum: [...field.enum] } : {}),
+    ...(field.minimum !== undefined ? { minimum: field.minimum } : {}),
+    ...(field.maximum !== undefined ? { maximum: field.maximum } : {}),
+    ...(field.minLength !== undefined ? { minLength: field.minLength } : {}),
+    ...(field.maxLength !== undefined ? { maxLength: field.maxLength } : {}),
+    ...(field.minItems !== undefined ? { minItems: field.minItems } : {}),
+    ...(field.maxItems !== undefined ? { maxItems: field.maxItems } : {}),
+  };
+  if (field.type === "string") return { type: "string", description, ...limits };
+  if (field.type === "number") return { type: "number", description, ...limits };
+  if (field.type === "boolean") return { type: "boolean", description };
+  if (field.type === "string[]") return { type: "array", items: { type: "string" }, description, ...limits };
+  if (field.type === "number[]") return { type: "array", items: { type: "number" }, description, ...limits };
+  const nested = ASSISTANT_TOOL_NESTED_ITEM_SCHEMAS[toolId]?.[name];
+  if (field.type === "object") {
+    return { ...(nested ?? { type: "object" as const, additionalProperties: true }), type: "object", description };
+  }
+  return {
+    type: "array",
+    items: nested ?? { type: "object", additionalProperties: true },
+    description,
+    ...limits,
+  };
+};
+
+/** 由 inputSchema + 中文说明生成标准 JSON Schema（type:"object", required, additionalProperties:false）。 */
+export const buildAssistantToolParameters = (
+  tool: Pick<AssistantToolBaseDefinition, "id" | "inputSchema">,
+): AssistantToolJsonSchema => {
+  const properties: Record<string, AssistantToolJsonSchemaProperty> = {};
+  const required: string[] = [];
+  for (const [name, field] of Object.entries(tool.inputSchema.properties)) {
+    properties[name] = buildAssistantToolPropertySchema(tool.id, name, field);
+    if (field.required) required.push(name);
+  }
+  return { type: "object", properties, required, additionalProperties: false };
+};
+
+export const ASSISTANT_TOOL_CATALOG: readonly AssistantToolDefinition[] = ASSISTANT_TOOL_BASE_CATALOG.map((tool) => ({
+  ...tool,
+  parameters: buildAssistantToolParameters(tool),
+}));
+
 export const getAssistantToolDefinition = (toolId: string) => (
   ASSISTANT_TOOL_CATALOG.find((tool) => tool.id === toolId) ?? null
 );
 
-const matchesFieldType = (type: AssistantToolDefinition["inputSchema"]["properties"][string]["type"], value: unknown) => {
+export const buildAssistantToolOpenAISchema = (
+  tool: Pick<AssistantToolDefinition, "id" | "description" | "routingHints" | "parameters">,
+): AssistantOpenAIToolSchema => ({
+  type: "function",
+  function: {
+    name: tool.id,
+    description: [
+      tool.description,
+      tool.routingHints?.length ? `路由提示：${tool.routingHints.join("；")}` : "",
+    ].filter(Boolean).join(" "),
+    parameters: tool.parameters,
+  },
+});
+
+/** 单个写工具（或任意工具）的 OpenAI tools 定义；未收录返回 null。 */
+export const getAssistantToolOpenAISchema = (toolId: string): AssistantOpenAIToolSchema | null => {
+  const tool = getAssistantToolDefinition(toolId);
+  return tool ? buildAssistantToolOpenAISchema(tool) : null;
+};
+
+export const getAssistantToolParameters = (toolId: string): AssistantToolJsonSchema | null => (
+  getAssistantToolDefinition(toolId)?.parameters ?? null
+);
+
+export type AssistantToolSchemaRuntimeInput =
+  | Pick<AssistantRuntimeConfig, "agentEnabledToolIds">
+  | readonly string[];
+
+/**
+ * 生成下发给模型的写工具（白名单）OpenAI tools 定义。
+ * - 传 runtime 或 toolId 数组时，只返回这些启用工具；不传则返回 catalog 全量（按 catalog 顺序）。
+ * - 不做用户权限过滤，调用方按 `getAssistantToolDefinition(id).permissions` 与 userHasPermission 自行过滤。
+ */
+export const getAssistantWriteToolOpenAISchemas = (
+  runtime?: AssistantToolSchemaRuntimeInput,
+): AssistantOpenAIToolSchema[] => {
+  if (runtime === undefined) {
+    return ASSISTANT_TOOL_CATALOG.map((tool) => buildAssistantToolOpenAISchema(tool));
+  }
+  const enabledToolIds: readonly string[] = Array.isArray(runtime)
+    ? runtime as readonly string[]
+    : (runtime as Pick<AssistantRuntimeConfig, "agentEnabledToolIds">).agentEnabledToolIds;
+  const enabled = new Set(enabledToolIds);
+  return ASSISTANT_TOOL_CATALOG
+    .filter((tool) => enabled.has(tool.id))
+    .map((tool) => buildAssistantToolOpenAISchema(tool));
+};
+
+const matchesFieldType = (type: AssistantToolBaseDefinition["inputSchema"]["properties"][string]["type"], value: unknown) => {
   if (type === "string") return typeof value === "string";
   if (type === "number") return typeof value === "number" && Number.isFinite(value);
   if (type === "boolean") return typeof value === "boolean";
@@ -185,38 +525,103 @@ const matchesFieldType = (type: AssistantToolDefinition["inputSchema"]["properti
   return value !== null && typeof value === "object" && !Array.isArray(value);
 };
 
-export const validateAssistantToolArgs = (toolId: string, args: Record<string, unknown>) => {
+export type AssistantToolArgsValidationResult =
+  | { ok: true; tool: AssistantToolDefinition }
+  | { ok: false; errors: string[] };
+
+const nestedAssistantToolArgsErrors = (toolId: string, args: Record<string, unknown>): string[] => {
+  const errors: string[] = [];
+  if (toolId === "risk.create.batch" && Array.isArray(args.risks)) {
+    args.risks.forEach((item, index) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return;
+      const riskName = (item as Record<string, unknown>).riskName;
+      if (typeof riskName !== "string" || !riskName.trim()) {
+        errors.push(`工具参数 risks 第 ${index + 1} 项缺少必填字段：riskName`);
+      } else if (riskName.length > 200) {
+        errors.push(`工具参数 risks 第 ${index + 1} 项的 riskName 内容过长`);
+      }
+    });
+  }
+  if (toolId === "todo.create.batch" && Array.isArray(args.items)) {
+    args.items.forEach((item, index) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return;
+      const title = (item as Record<string, unknown>).title;
+      if (typeof title !== "string" || !title.trim()) {
+        errors.push(`工具参数 items 第 ${index + 1} 项缺少必填字段：title`);
+      } else if (title.length > 200) {
+        errors.push(`工具参数 items 第 ${index + 1} 项的 title 内容过长`);
+      }
+    });
+  }
+  if (
+    toolId === "risk.create.from-analysis"
+    && args.issue
+    && typeof args.issue === "object"
+    && !Array.isArray(args.issue)
+  ) {
+    const message = (args.issue as Record<string, unknown>).message;
+    if (typeof message !== "string" || !message.trim()) {
+      errors.push("工具参数 issue 缺少必填字段：message");
+    }
+  }
+  return errors;
+};
+
+/**
+ * 严格强类型校验，一次性收集全部参数错误，供 Agent Loop 回喂模型自我修正。
+ * 先校验未声明字段与顶层类型/范围，再校验 risk.create.batch / todo.create.batch /
+ * risk.create.from-analysis 的嵌套必填字段。
+ */
+export const validateAssistantToolArgsDetailed = (
+  toolId: string,
+  args: Record<string, unknown>,
+): AssistantToolArgsValidationResult => {
   const tool = getAssistantToolDefinition(toolId);
-  if (!tool) return { ok: false as const, error: "不支持的 Agent 工具" };
+  if (!tool) return { ok: false, errors: ["不支持的 Agent 工具"] };
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return { ok: false, errors: ["工具参数必须是 JSON 对象"] };
+  }
+  const errors: string[] = [];
   const unknownKeys = Object.keys(args).filter((key) => !Object.hasOwn(tool.inputSchema.properties, key));
-  if (unknownKeys.length > 0) return { ok: false as const, error: `工具参数包含未声明字段：${unknownKeys.join("、")}` };
+  if (unknownKeys.length > 0) errors.push(`工具参数包含未声明字段：${unknownKeys.join("、")}`);
   for (const [name, field] of Object.entries(tool.inputSchema.properties)) {
     const value = args[name];
     if (value === undefined || value === null) {
-      if (field.required) return { ok: false as const, error: `工具参数缺少必填字段：${name}` };
+      if (field.required) errors.push(`工具参数缺少必填字段：${name}`);
       continue;
     }
-    if (!matchesFieldType(field.type, value)) return { ok: false as const, error: `工具参数 ${name} 类型无效` };
+    if (!matchesFieldType(field.type, value)) {
+      errors.push(`工具参数 ${name} 类型无效`);
+      continue;
+    }
     if (typeof value === "string") {
-      if (field.minLength !== undefined && value.length < field.minLength) return { ok: false as const, error: `工具参数 ${name} 内容过短` };
-      if (field.maxLength !== undefined && value.length > field.maxLength) return { ok: false as const, error: `工具参数 ${name} 内容过长` };
-      if (field.enum && !field.enum.includes(value)) return { ok: false as const, error: `工具参数 ${name} 不在允许范围内` };
+      if (field.minLength !== undefined && value.length < field.minLength) errors.push(`工具参数 ${name} 内容过短`);
+      if (field.maxLength !== undefined && value.length > field.maxLength) errors.push(`工具参数 ${name} 内容过长`);
+      if (field.enum && !field.enum.includes(value)) errors.push(`工具参数 ${name} 不在允许范围内`);
     }
     if (typeof value === "number") {
-      if (field.minimum !== undefined && value < field.minimum) return { ok: false as const, error: `工具参数 ${name} 小于允许值` };
-      if (field.maximum !== undefined && value > field.maximum) return { ok: false as const, error: `工具参数 ${name} 大于允许值` };
+      if (field.minimum !== undefined && value < field.minimum) errors.push(`工具参数 ${name} 小于允许值`);
+      if (field.maximum !== undefined && value > field.maximum) errors.push(`工具参数 ${name} 大于允许值`);
     }
     if (Array.isArray(value)) {
-      if (field.minItems !== undefined && value.length < field.minItems) return { ok: false as const, error: `工具参数 ${name} 数量不足` };
-      if (field.maxItems !== undefined && value.length > field.maxItems) return { ok: false as const, error: `工具参数 ${name} 数量过多` };
+      if (field.minItems !== undefined && value.length < field.minItems) errors.push(`工具参数 ${name} 数量不足`);
+      if (field.maxItems !== undefined && value.length > field.maxItems) errors.push(`工具参数 ${name} 数量过多`);
       if (field.type === "number[]") {
-        if (value.some((item) => !Number.isInteger(item))) return { ok: false as const, error: `工具参数 ${name} 必须为整数数组` };
-        if (field.minimum !== undefined && value.some((item) => item < field.minimum!)) return { ok: false as const, error: `工具参数 ${name} 包含小于允许值的项目` };
-        if (field.maximum !== undefined && value.some((item) => item > field.maximum!)) return { ok: false as const, error: `工具参数 ${name} 包含大于允许值的项目` };
+        if (value.some((item) => !Number.isInteger(item))) errors.push(`工具参数 ${name} 必须为整数数组`);
+        if (field.minimum !== undefined && value.some((item) => item < field.minimum!)) errors.push(`工具参数 ${name} 包含小于允许值的项目`);
+        if (field.maximum !== undefined && value.some((item) => item > field.maximum!)) errors.push(`工具参数 ${name} 包含大于允许值的项目`);
       }
     }
   }
-  return { ok: true as const, tool };
+  errors.push(...nestedAssistantToolArgsErrors(toolId, args));
+  return errors.length > 0 ? { ok: false, errors } : { ok: true, tool };
+};
+
+/** 兼容入口：返回首个错误（保持旧调用方与既有测试语义）。 */
+export const validateAssistantToolArgs = (toolId: string, args: Record<string, unknown>) => {
+  const result = validateAssistantToolArgsDetailed(toolId, args);
+  if (!result.ok) return { ok: false as const, error: result.errors[0] };
+  return { ok: true as const, tool: result.tool };
 };
 
 const DEFAULT_TOOL_IDS = ASSISTANT_TOOL_CATALOG.map((item) => item.id);

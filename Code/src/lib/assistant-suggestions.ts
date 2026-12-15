@@ -1,6 +1,20 @@
-import type { AssistantMessageInput, ProjectAssistantContext } from "@/lib/project-assistant";
+import type {
+  AssistantMessageInput,
+  ProjectAssistantContext,
+  ProjectAssistantSummaryContext,
+} from "@/lib/project-assistant";
 
 type SuggestionDomain = "TASK" | "ITEM" | "RISK" | "BUDGET" | "DOCUMENT" | "TODO" | "PORTFOLIO";
+
+/**
+ * P2.1：推荐问题同时支持
+ * - 完整上下文 `ProjectAssistantContext`（POST 回答完成后使用，保持既有行为）；
+ * - 轻量摘要 `ProjectAssistantSummaryContext`（GET 打开面板时使用，不触发重型查询/CPM）。
+ */
+export type AssistantSuggestionContext =
+  | ProjectAssistantContext
+  | ProjectAssistantSummaryContext
+  | null;
 
 const DOMAIN_KEYWORDS: Record<SuggestionDomain, RegExp> = {
   TASK: /任务|甘特|进度|延期|关键路径|计划/u,
@@ -22,8 +36,30 @@ const DOMAIN_PROMPTS: Record<SuggestionDomain, string[]> = {
   PORTFOLIO: ["汇总进行中的项目", "哪些项目需要优先关注", "查看我的跨项目待办"],
 };
 
-const availableDomains = (context: ProjectAssistantContext | null): SuggestionDomain[] => {
+const isSummaryContext = (context: AssistantSuggestionContext): context is ProjectAssistantSummaryContext => {
+  if (!context) return false;
+  const candidate = context as Partial<ProjectAssistantSummaryContext>;
+  return Boolean(
+    candidate.counts
+    && typeof candidate.counts === "object"
+    && typeof candidate.counts.overdueTasks === "number"
+    && typeof candidate.counts.tasks === "number",
+  );
+};
+
+const availableDomains = (context: AssistantSuggestionContext): SuggestionDomain[] => {
   if (!context?.project) return ["PORTFOLIO", "TODO"];
+  if (isSummaryContext(context)) {
+    const { counts, modules } = context;
+    return [
+      ...(counts.tasks > 0 ? ["TASK" as const] : []),
+      ...(counts.matters > 0 ? ["ITEM" as const] : []),
+      ...(counts.risks > 0 ? ["RISK" as const] : []),
+      ...(modules?.budget ? ["BUDGET" as const] : []),
+      ...(counts.documents > 0 ? ["DOCUMENT" as const] : []),
+      "TODO",
+    ];
+  }
   return [
     ...(context.progress.total > 0 ? ["TASK" as const] : []),
     ...(context.weeklyItems.length > 0 ? ["ITEM" as const] : []),
@@ -39,7 +75,7 @@ export const buildAssistantSuggestions = ({
   history,
   limit = 4,
 }: {
-  context: ProjectAssistantContext | null;
+  context: AssistantSuggestionContext;
   history: AssistantMessageInput[];
   limit?: number;
 }) => {

@@ -7,9 +7,16 @@ const { callAssistantProviderModel } = vi.hoisted(() => ({
 vi.mock("@/lib/assistant-provider-client", () => ({ callAssistantProviderModel }))
 
 import type { AssistantRuntimeConfig } from "@/lib/assistant-settings"
-import type { ProjectAssistantContext } from "@/lib/project-assistant"
 import {
+  PROJECT_ASSISTANT_SUMMARY_MAX_BYTES,
+  projectAssistantSummaryByteSize,
+  type ProjectAssistantContext,
+  type ProjectAssistantSummaryContext,
+} from "@/lib/project-assistant"
+import {
+  buildProjectAssistantAgentSystemPrompt,
   callProjectAssistantModel,
+  LEGACY_PROJECT_SNAPSHOT_MAX_BYTES,
   parseActionWorkflowPlannerResponse,
   planProjectAssistantActionWithModel,
   planProjectAssistantWorkflowWithModel,
@@ -72,6 +79,34 @@ const context = {
   recentOperations: [],
 } as unknown as ProjectAssistantContext
 
+const summary = {
+  generatedAt: "2026-12-15T08:00:00.000Z",
+  project: {
+    id: "project-1",
+    name: "示例项目",
+    code: "P001",
+    clientName: "客户A",
+    status: "IN_PROGRESS",
+    statusLabel: "进行中",
+    startDate: "2026-01-01",
+    expectedEndDate: "2026-12-31",
+    deviceCount: 2,
+  },
+  counts: {
+    members: 2,
+    tasks: 99,
+    overdueTasks: 7,
+    incompleteMatters: 5,
+    matters: 9,
+    highRisks: 3,
+    risks: 8,
+    documents: 4,
+    openTodos: 2,
+    pendingApprovals: 1,
+  },
+  modules: { budget: true },
+} satisfies ProjectAssistantSummaryContext
+
 describe("project assistant model routing", () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -111,6 +146,148 @@ describe("project assistant model routing", () => {
     })
 
     expect(answer).toBeNull()
+  })
+
+  it("injects only the <2KB summary and Read Tools guidance in agent mode instead of full project context", async () => {
+    callAssistantProviderModel.mockResolvedValue("已根据只读工具返回的数据完成回答。")
+    const intent = detectProjectAssistantQueryIntent("分析当前项目进度")
+
+    const answer = await callProjectAssistantModel({
+      message: "分析当前项目进度",
+      history: [],
+      context,
+      rag: null,
+      runtime,
+      intent,
+      summaryContext: summary,
+      readToolsEnabled: true,
+    })
+
+    expect(answer).toBe("已根据只读工具返回的数据完成回答。")
+    const request = callAssistantProviderModel.mock.calls[0][0]
+    const systemContent = request.messages[0].content as string
+    const userContent = request.messages.at(-1).content as string
+    expect(systemContent).toContain("已授权项目轻量摘要")
+    expect(systemContent).toContain(JSON.stringify(summary))
+    expect(systemContent).toContain("read.gantt.tasks")
+    expect(systemContent).toContain("read.matters.query")
+    expect(systemContent).not.toContain("兼容模式数据节选")
+    expect(request.messages.map((message: { content: string }) => message.content).join("\n"))
+      .not.toContain("Task001")
+    expect(userContent).not.toContain("示例项目")
+    expect(userContent).not.toContain("Task001")
+    expect(userContent).not.toContain("已授权实时上下文")
+    expect(projectAssistantSummaryByteSize(summary)).toBeLessThanOrEqual(PROJECT_ASSISTANT_SUMMARY_MAX_BYTES)
+  })
+
+  it("keeps legacy mode answerable with a bounded data excerpt instead of a 90k full-table dump", async () => {
+    callAssistantProviderModel.mockResolvedValue("共 300 个任务。")
+    const largeContext = {
+      ...context,
+      progress: {
+        total: 300,
+        completed: 100,
+        average: 55,
+        overdue: 50,
+        tasks: Array.from({ length: 300 }, (_, index) => ({
+          id: `task-${index + 1}`,
+          code: `Task${index + 1}`,
+          name: `任务名称${index + 1}${"长".repeat(40)}`,
+          progress: index % 100,
+          plannedStart: "2026-01-01",
+          plannedEnd: "2026-12-01",
+          isMilestone: false,
+        })),
+      },
+    } as unknown as ProjectAssistantContext
+
+    await callProjectAssistantModel({
+      message: "查看当前项目的任务进度",
+      history: [],
+      context: largeContext,
+      rag: null,
+      runtime,
+      intent: detectProjectAssistantQueryIntent("查看当前项目的任务进度"),
+    })
+
+    const request = callAssistantProviderModel.mock.calls[0][0]
+    const systemContent = request.messages[0].content as string
+    expect(systemContent).toContain("已授权项目轻量摘要")
+    expect(systemContent).toContain("兼容模式数据节选")
+    expect(systemContent).toContain("兼容回答模式")
+    expect(systemContent).not.toContain("必须调用对应只读工具")
+    const markerIndex = systemContent.indexOf("兼容模式数据节选")
+    const jsonStart = systemContent.indexOf("\n", markerIndex) + 1
+    const excerpt = JSON.parse(systemContent.slice(jsonStart)) as {
+      tasks?: unknown[]
+      taskSummary?: { total?: number; overdue?: number }
+    }
+    // 300 个任务只注入有限条数节选（上限 12 条），且整体 JSON 受 8KB 保护。
+    expect(Array.isArray(excerpt.tasks)).toBe(true)
+    expect(excerpt.tasks!.length).toBeLessThanOrEqual(12)
+    expect(excerpt.taskSummary?.total).toBe(300)
+    expect(new TextEncoder().encode(JSON.stringify(excerpt)).length)
+      .toBeLessThanOrEqual(LEGACY_PROJECT_SNAPSHOT_MAX_BYTES)
+    // 旧的“已授权实时上下文：{...90k...}”注入段必须彻底消失（系统规则文案中的“已授权实时上下文、”不属于注入段）。
+    expect(systemContent).not.toContain("已授权实时上下文：")
+  })
+
+  it("does not leak project summary or excerpts into identity questions", async () => {
+    callAssistantProviderModel.mockResolvedValue("我是佳佳")
+
+    await callProjectAssistantModel({
+      message: "你是谁？",
+      history: [],
+      context,
+      rag: null,
+      runtime,
+      intent: detectProjectAssistantQueryIntent("你是谁？"),
+      summaryContext: summary,
+      readToolsEnabled: true,
+    })
+
+    const request = callAssistantProviderModel.mock.calls[0][0]
+    const combined = request.messages.map((message: { content: string }) => message.content).join("\n")
+    expect(request.messages[0].content).toContain("你的名字是“佳佳”")
+    expect(combined).not.toContain("示例项目")
+    expect(combined).not.toContain("Task001")
+    expect(combined).not.toContain("已授权项目轻量摘要")
+    expect(combined).not.toContain("read.gantt.tasks")
+  })
+
+  it("does not fall back to full project context in agent mode when no project summary is available", async () => {
+    callAssistantProviderModel.mockResolvedValue("请先在系统中选择项目。")
+
+    await callProjectAssistantModel({
+      message: "查看当前项目的任务",
+      history: [],
+      context,
+      rag: null,
+      runtime,
+      intent: detectProjectAssistantQueryIntent("查看当前项目的任务"),
+      summaryContext: null,
+      readToolsEnabled: true,
+    })
+
+    const request = callAssistantProviderModel.mock.calls[0][0]
+    const combined = request.messages.map((message: { content: string }) => message.content).join("\n")
+    expect(request.messages[0].content).toContain("当前未选择可访问的项目")
+    expect(combined).not.toContain("Task001")
+    expect(combined).not.toContain("示例项目")
+    expect(combined).not.toContain("兼容模式数据节选")
+  })
+
+  it("builds an agent-loop system prompt from identity rules plus the lightweight summary", () => {
+    const prompt = buildProjectAssistantAgentSystemPrompt({ runtime, summaryContext: summary })
+
+    expect(prompt).toContain("你的名字是“佳佳”")
+    expect(prompt).toContain("已授权项目轻量摘要")
+    expect(prompt).toContain(JSON.stringify(summary))
+    expect(prompt).toContain("read.gantt.tasks")
+    expect(prompt).toContain("read.project.summary")
+    expect(prompt).not.toContain("Task001")
+    expect(prompt).not.toContain("兼容模式数据节选")
+    expect(projectAssistantSummaryByteSize(summary)).toBeLessThanOrEqual(PROJECT_ASSISTANT_SUMMARY_MAX_BYTES)
   })
 
   it("uses the model as an RPMS-style planner for ambiguous follow-up questions", async () => {

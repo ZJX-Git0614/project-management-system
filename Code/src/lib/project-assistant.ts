@@ -2,6 +2,7 @@ import { prisma } from "@/lib/prisma"
 import type { JwtPayload } from "@/lib/auth"
 import { buildAssistantScheduleContextV1 } from "@/lib/assistant-schedule-adapter"
 import { itemStatusFromProgress } from "@/lib/item-progress"
+import { accessibleProjectWhere, hasProjectAccess } from "@/lib/project-access"
 import {
   resourceScheduleAnalysis,
   serializeResourceCandidate,
@@ -14,6 +15,56 @@ export type AssistantMessageInput = {
 }
 
 export type ProjectAssistantContext = Awaited<ReturnType<typeof buildProjectAssistantContext>>
+
+/** P2.1：轻量项目摘要的 JSON 字节上限（严格 < 2KB）。 */
+export const PROJECT_ASSISTANT_SUMMARY_MAX_BYTES = 2048
+
+export type ProjectAssistantSummaryUser = Pick<JwtPayload, "userId" | "displayName"> & {
+  assignedRoleNames?: string[]
+}
+
+export type ProjectAssistantSummaryProject = {
+  id: string
+  name: string
+  code: string
+  clientName: string
+  status: string
+  statusLabel: string
+  startDate: string
+  expectedEndDate: string
+  deviceCount: number
+}
+
+/**
+ * 轻量统计口径与 `read.project.summary` 只读工具保持一致：
+ * - tasks：全部甘特任务数；
+ * - overdueTasks：progress < 100 且 finishDate 非空且早于今天；
+ * - incompleteMatters：progress < 100 的项目事项数（progress >= 100 即 DONE）；
+ * - highRisks：level === "高" 的风险数；
+ * - openTodos：OPEN 且目标为当前用户 / 空目标的待办数；
+ * - pendingApprovals：PENDING 且与当前用户相关（发起人或当前节点审批人）的审批数。
+ */
+export type ProjectAssistantSummaryCounts = {
+  members: number
+  tasks: number
+  overdueTasks: number
+  incompleteMatters: number
+  matters: number
+  highRisks: number
+  risks: number
+  documents: number
+  openTodos: number
+  pendingApprovals: number
+}
+
+export type ProjectAssistantSummaryContext = {
+  generatedAt: string
+  project: ProjectAssistantSummaryProject | null
+  counts: ProjectAssistantSummaryCounts
+  modules: {
+    budget: boolean
+  }
+}
 
 const PROJECT_STATUS_LABEL: Record<string, string> = {
   DRAFT: "草稿",
@@ -83,9 +134,20 @@ export const buildProjectAssistantContext = async (params: {
   projectId?: string | null
   includeResourceOptimization?: boolean
 }) => {
-  const projectId = params.projectId?.trim() || ""
+  const requestedProjectId = params.projectId?.trim() || ""
+  const accessUser = {
+    userId: params.user.userId,
+    displayName: params.user.displayName,
+    assignedRoleNames: params.user.assignedRoleNames ?? [],
+  }
+  // 纵深防御：即使上层路由遗漏，也不为无权访问的项目构建任何上下文数据；
+  // 保留上下文对象结构（project 为 null）以兼容既有调用方的 context.project 判定。
+  const projectId = requestedProjectId && await hasProjectAccess(accessUser, requestedProjectId)
+    ? requestedProjectId
+    : ""
   const [projects, project, globalTodos] = await Promise.all([
     prisma.project.findMany({
+      where: accessibleProjectWhere(accessUser),
       orderBy: { createdAt: "desc" },
       take: 30,
       select: {
@@ -540,6 +602,299 @@ export const buildProjectAssistantContext = async (params: {
       createdAt: history.createdAt.toISOString(),
     })),
   }
+}
+
+const summaryText = (value: unknown, maxChars: number) => {
+  const text = String(value ?? "").trim()
+  return text.length > maxChars ? `${text.slice(0, Math.max(1, maxChars - 1))}…` : text
+}
+
+export const projectAssistantSummaryByteSize = (summary: ProjectAssistantSummaryContext) => (
+  new TextEncoder().encode(JSON.stringify(summary)).length
+)
+
+/**
+ * 严格保证摘要 JSON ≤ 2KB：正常项目直接返回；极端长名称/控制字符导致超限时，
+ * 逐级收缩项目文本字段，最后退化为仅保留统计计数（固定结构本身 < 1KB）。
+ */
+const clampProjectAssistantSummary = (
+  summary: ProjectAssistantSummaryContext,
+): ProjectAssistantSummaryContext => {
+  const normalized: ProjectAssistantSummaryContext = {
+    ...summary,
+    project: summary.project
+      ? {
+          ...summary.project,
+          name: summaryText(summary.project.name, 60),
+          code: summaryText(summary.project.code, 30),
+          clientName: summaryText(summary.project.clientName, 40),
+          status: summaryText(summary.project.status, 20),
+          statusLabel: summaryText(summary.project.statusLabel, 20),
+          startDate: summaryText(summary.project.startDate, 10),
+          expectedEndDate: summaryText(summary.project.expectedEndDate, 10),
+        }
+      : null,
+  }
+  if (projectAssistantSummaryByteSize(normalized) <= PROJECT_ASSISTANT_SUMMARY_MAX_BYTES) return normalized
+
+  if (normalized.project) {
+    const compact: ProjectAssistantSummaryContext = {
+      ...normalized,
+      project: {
+        ...normalized.project,
+        name: summaryText(normalized.project.name, 16),
+        code: summaryText(normalized.project.code, 12),
+        clientName: summaryText(normalized.project.clientName, 8),
+        status: summaryText(normalized.project.status, 12),
+        statusLabel: summaryText(normalized.project.statusLabel, 12),
+      },
+    }
+    if (projectAssistantSummaryByteSize(compact) <= PROJECT_ASSISTANT_SUMMARY_MAX_BYTES) return compact
+  }
+
+  // 计数与模块标记固定占用远小于 2KB；极端情况下丢弃项目文本以守住体积红线。
+  return { ...normalized, project: null }
+}
+
+const emptySummaryCounts = (): ProjectAssistantSummaryCounts => ({
+  members: 0,
+  tasks: 0,
+  overdueTasks: 0,
+  incompleteMatters: 0,
+  matters: 0,
+  highRisks: 0,
+  risks: 0,
+  documents: 0,
+  openTodos: 0,
+  pendingApprovals: 0,
+})
+
+const toSummaryProject = (project: {
+  id: string
+  name: string
+  code: string
+  clientName: string
+  status: string
+  startDate: string
+  expectedEndDate: string
+  deviceCount: number
+}): ProjectAssistantSummaryProject => ({
+  id: project.id,
+  name: project.name,
+  code: project.code,
+  clientName: project.clientName,
+  status: project.status,
+  statusLabel: PROJECT_STATUS_LABEL[project.status] || project.status,
+  startDate: project.startDate,
+  expectedEndDate: project.expectedEndDate,
+  deviceCount: project.deviceCount,
+})
+
+/**
+ * P2.1：轻量项目元数据摘要。
+ *
+ * 仅执行 `hasProjectAccess`（一次成员校验）+ `project.findUnique`（含 `_count` 关系统计）
+ * + 5 个过滤 `count` 聚合；不加载甘特任务/事项/风险明细，不运行 CPM、挣值或资源排期。
+ * 无权访问或项目不存在时返回 null；返回 JSON 严格 ≤ 2KB。
+ */
+export const buildProjectAssistantSummaryContext = async (
+  user: ProjectAssistantSummaryUser,
+  projectId: string,
+  options: { now?: Date } = {},
+): Promise<ProjectAssistantSummaryContext | null> => {
+  const targetProjectId = String(projectId ?? "").trim()
+  if (!targetProjectId) return null
+  const accessUser = {
+    userId: user.userId,
+    displayName: user.displayName,
+    assignedRoleNames: user.assignedRoleNames ?? [],
+  }
+  if (!(await hasProjectAccess(accessUser, targetProjectId))) return null
+
+  const now = options.now ?? new Date()
+  const statusDate = now.toISOString().slice(0, 10)
+  const project = await prisma.project.findUnique({
+    where: { id: targetProjectId },
+    select: {
+      id: true,
+      name: true,
+      code: true,
+      clientName: true,
+      status: true,
+      startDate: true,
+      expectedEndDate: true,
+      deviceCount: true,
+      budgetSetting: { select: { contractAmount: true } },
+      _count: {
+        select: {
+          projectMembers: true,
+          ganttTasks: true,
+          weeklyItems: true,
+          riskRegisterItems: true,
+          documentFiles: true,
+          budgetCategories: true,
+        },
+      },
+    },
+  })
+  if (!project) return null
+
+  const [
+    overdueTasks,
+    incompleteMatters,
+    highRisks,
+    openTodos,
+    pendingApprovals,
+  ] = await Promise.all([
+    prisma.projectGanttTask.count({
+      where: {
+        projectId: targetProjectId,
+        progress: { lt: 100 },
+        finishDate: { not: "", lt: statusDate },
+      },
+    }),
+    prisma.weeklyItem.count({
+      where: { projectId: targetProjectId, progress: { lt: 100 } },
+    }),
+    prisma.riskRegisterItem.count({
+      where: { projectId: targetProjectId, level: "高" },
+    }),
+    // 与项目待办可见口径保持一致：只统计当前用户可见的 OPEN 待办（含空目标待办）。
+    prisma.todoItem.count({
+      where: {
+        projectId: targetProjectId,
+        status: "OPEN",
+        OR: [
+          { targetAccountId: user.userId },
+          {
+            targetAccountId: null,
+            OR: [
+              { targetPersonName: "" },
+              { targetPersonName: user.displayName },
+              { targetPersonName: null },
+            ],
+          },
+        ],
+      },
+    }),
+    // 与审批可见口径保持一致：仅统计当前用户发起或当前节点分配给当前用户的待审审批。
+    prisma.approvalWorkflowInstance.count({
+      where: {
+        projectId: targetProjectId,
+        status: "PENDING",
+        OR: [
+          { requesterAccountId: user.userId },
+          {
+            nodes: {
+              some: {
+                status: "PENDING",
+                assignments: { some: { accountId: user.userId, status: "PENDING" } },
+              },
+            },
+          },
+        ],
+      },
+    }),
+  ])
+
+  return clampProjectAssistantSummary({
+    generatedAt: now.toISOString(),
+    project: toSummaryProject(project),
+    counts: {
+      members: project._count.projectMembers,
+      tasks: project._count.ganttTasks,
+      overdueTasks,
+      incompleteMatters,
+      matters: project._count.weeklyItems,
+      highRisks,
+      risks: project._count.riskRegisterItems,
+      documents: project._count.documentFiles,
+      openTodos,
+      pendingApprovals,
+    },
+    modules: {
+      budget: project._count.budgetCategories > 0 || Boolean(project.budgetSetting),
+    },
+  })
+}
+
+/**
+ * 从已构建的完整上下文中离线提炼同构轻量摘要，保证旧调用方（未重新查询数据库）
+ * 与 legacy 回答模式仍能注入 ≤ 2KB 的项目摘要，且不产生额外数据库查询。
+ */
+export const buildProjectAssistantSummaryFromContext = (
+  context: ProjectAssistantContext,
+  options: { now?: Date } = {},
+): ProjectAssistantSummaryContext => {
+  const project = context.project ?? null
+  if (!project) {
+    return clampProjectAssistantSummary({
+      generatedAt: context.generatedAt || (options.now ?? new Date()).toISOString(),
+      project: null,
+      counts: emptySummaryCounts(),
+      modules: { budget: false },
+    })
+  }
+  const tasks = context.progress?.tasks ?? []
+  const statusDate = (context.generatedAt || (options.now ?? new Date()).toISOString()).slice(0, 10)
+  const overdueTasks = typeof context.progress?.overdue === "number"
+    ? context.progress.overdue
+    : tasks.filter((task) => task.progress < 100 && task.plannedEnd && task.plannedEnd < statusDate).length
+  const weeklyItems = context.weeklyItems ?? []
+  const risks = context.risks ?? []
+  const documents = context.documents ?? []
+  const todos = context.todos ?? []
+  const approvals = context.approvals ?? []
+  return clampProjectAssistantSummary({
+    generatedAt: context.generatedAt || (options.now ?? new Date()).toISOString(),
+    project: toSummaryProject(project),
+    counts: {
+      members: context.members?.length ?? 0,
+      tasks: typeof context.progress?.total === "number" ? context.progress.total : tasks.length,
+      overdueTasks,
+      incompleteMatters: weeklyItems.filter((item) => Number(item.progress) < 100).length,
+      matters: weeklyItems.length,
+      highRisks: risks.filter((risk) => String(risk.level ?? "").trim() === "高").length,
+      risks: risks.length,
+      documents: documents.length,
+      openTodos: todos.length,
+      pendingApprovals: approvals.filter((approval) => approval.status === "PENDING").length,
+    },
+    modules: {
+      budget: (context.budget?.categories?.length ?? 0) > 0 || (context.budget?.contractAmount ?? 0) > 0,
+    },
+  })
+}
+
+/**
+ * 生成注入 System Prompt 的轻量摘要文本（JSON 本体 ≤ 2KB）。
+ * - readToolsEnabled=true：Agent Loop 场景，明确要求模型按需调用 Read Tools 获取明细；
+ * - readToolsEnabled=false：兼容/legacy 场景，仅允许基于摘要、数据节选、知识库与手册回答。
+ */
+export const formatProjectAssistantSummaryPrompt = (
+  summary: ProjectAssistantSummaryContext | null,
+  options: { readToolsEnabled?: boolean } = {},
+) => {
+  const readToolsEnabled = options.readToolsEnabled === true
+  if (!summary?.project) {
+    return readToolsEnabled
+      ? "当前未选择可访问的项目。没有项目上下文时不得编造具体项目、任务、事项、风险、预算、成员或文档数据；涉及项目明细的问题，请提示用户先在系统中选择项目后再查询，项目组合与待办范围以服务端返回的数据为准。"
+      : "当前未选择可访问的项目。项目组合范围之外的数据不可见，不得编造具体项目、任务、事项、风险、预算、成员或文档数据。"
+  }
+  const lines = [
+    `已授权项目轻量摘要（服务端实时统计；JSON ${projectAssistantSummaryByteSize(summary)} 字节，上限 ${PROJECT_ASSISTANT_SUMMARY_MAX_BYTES} 字节；这是唯一注入的项目数据）：`,
+    JSON.stringify(summary),
+  ]
+  if (readToolsEnabled) {
+    lines.push(
+      "明细检索要求：以上仅为统计摘要。涉及具体任务、事项、风险、预算、成员、文档、排期分析、挣值等明细时，必须调用对应只读工具获取准确数据：read.project.summary、read.gantt.tasks、read.schedule.analysis、read.earned_value.summary、read.matters.query、read.risks.query、read.budget.summary、read.members.and_docs。只能引用工具返回的真实 ID、编号、名称和数值，不得根据摘要或历史对话编造明细。",
+    )
+  } else {
+    lines.push(
+      "当前为兼容回答模式（未启用 Read Tools）：仅能基于上方摘要、服务端提供的数据节选、知识库片段与本地手册回答；未提供的数据不得编造，应如实说明需要在系统页面查看或启用 Agent 模式。",
+    )
+  }
+  return lines.join("\n")
 }
 
 const searchContext = (query: string, context: ProjectAssistantContext) => {
