@@ -446,70 +446,70 @@ export default function RoleConfigPage() {
                 onChange={(event) => setRoleName(event.target.value)}
                 placeholder="如：项目经理"
                 required
-                className="h-8 w-full rounded-md border border-slate-200 bg-white px-2 text-xs"
+                className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground"
               />
             </div>
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-slate-700">一角多人</label>
+              <label className="block text-xs font-medium text-muted-foreground">一角多人</label>
               <select
                 value={allowMultiple ? "YES" : "NO"}
                 onChange={(event) => setAllowMultiple(event.target.value === "YES")}
-                className="h-8 w-full rounded-md border border-slate-200 bg-white px-2 text-xs"
+                className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground"
               >
                 <option value="YES">是（同一项目可分配多人）</option>
                 <option value="NO">否（同一项目仅一人）</option>
               </select>
             </div>
-            <div className="text-[10px] text-slate-500">添加后将自动打开权限编辑弹窗，可继续配置该角色的权限点。</div>
+            <div className="text-[10px] text-muted-foreground">添加后将自动打开权限编辑弹窗，可继续配置该角色的权限点。</div>
           </form>
         </ModalDialog>
 
       {/* 编辑角色弹窗 */}
       {editDialog.open && editDialog.role && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-6 backdrop-blur-[1px]"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6 backdrop-blur-[2px]"
           role="dialog"
           aria-modal="true"
           onClick={closeEditDialog}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-2xl"
+            className="w-full max-w-md rounded-lg border border-border bg-card shadow-[var(--app-shadow-dialog)]"
             onClick={(event) => event.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
-              <div className="text-lg font-semibold text-slate-900">编辑角色</div>
-              <button type="button" className="rounded-lg border border-slate-200 px-3 py-1 text-sm text-slate-600 hover:bg-slate-50" onClick={closeEditDialog}>
+            <div className="flex items-center justify-between border-b border-border px-6 py-4">
+              <div className="text-base font-semibold text-foreground">编辑角色</div>
+              <button type="button" className="rounded-md border border-border px-3 py-1 text-xs text-muted-foreground hover:bg-muted/50 hover:text-foreground" onClick={closeEditDialog}>
                 取消
               </button>
             </div>
             <form onSubmit={handleEditSubmit} className="space-y-4 p-6">
               <div>
-                <label className="mb-1 block text-sm text-slate-600">角色名称</label>
+                <label className="mb-1.5 block text-xs text-muted-foreground">角色名称</label>
                 <input
                   value={editRoleName}
                   onChange={(e) => setEditRoleName(e.target.value)}
                   required
                   disabled={editDialog.role.systemPreset}
-                  className="w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-1 focus:ring-primary disabled:cursor-not-allowed disabled:opacity-50"
+                  className="h-9 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground focus:border-primary/50 focus:outline-none focus:ring-1 focus:ring-primary/25 disabled:cursor-not-allowed disabled:opacity-50"
                 />
-                {editDialog.role.systemPreset && <div className="mt-1 text-xs text-amber-600">系统预置角色，名称只读</div>}
+                {editDialog.role.systemPreset && <div className="mt-1 text-xs text-warning">系统预置角色，名称只读</div>}
               </div>
               <div>
-                <label className="mb-1 block text-sm text-slate-600">一角多人</label>
+                <label className="mb-1.5 block text-xs text-muted-foreground">一角多人</label>
                 <select
                   value={editAllowMultiple ? "YES" : "NO"}
                   onChange={(e) => setEditAllowMultiple(e.target.value === "YES")}
-                  className="w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-1 focus:ring-primary"
+                  className="h-9 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground focus:border-primary/50 focus:outline-none focus:ring-1 focus:ring-primary/25"
                 >
                   <option value="YES">是（允许同一角色有多人）</option>
                   <option value="NO">否（同一角色只能一人）</option>
                 </select>
               </div>
               <div className="flex justify-end gap-2 pt-2">
-                <button type="button" className="rounded-lg border border-slate-200 px-4 py-2 text-sm text-slate-600 hover:bg-slate-50" onClick={closeEditDialog}>
+                <button type="button" className="rounded-md border border-border px-4 py-1.5 text-sm text-muted-foreground hover:bg-muted/50 hover:text-foreground" onClick={closeEditDialog}>
                   取消
                 </button>
-                <button type="submit" className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90">
+                <button type="submit" className="rounded-md bg-primary px-4 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/90">
                   保存
                 </button>
               </div>
@@ -520,22 +520,22 @@ export default function RoleConfigPage() {
 
       {permissionDialog.open && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-6 backdrop-blur-[1px]"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6 backdrop-blur-[2px]"
           role="dialog"
           aria-modal="true"
           aria-label={permissionDialog.mode === "view" ? "权限查看窗口" : "权限修改窗口"}
           onClick={() => closePermissionDialog()}
         >
           <div
-            className="flex h-[78vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+            className="flex h-[78vh] w-full max-w-5xl flex-col overflow-hidden rounded-lg border border-border bg-card shadow-[var(--app-shadow-dialog)]"
             onClick={(event) => event.stopPropagation()}
           >
-            <div className="flex items-start justify-between border-b border-slate-200 px-6 py-5">
+            <div className="flex items-start justify-between border-b border-border px-6 py-4">
               <div>
-                <div className="text-xl font-semibold text-slate-900">
+                <div className="text-base font-semibold text-foreground">
                   {permissionDialog.mode === "view" ? "权限查看" : permissionDialog.fromNewRole ? "配置角色权限（可选）" : "权限修改"}
                 </div>
-                <div className="mt-1 text-sm text-slate-500">
+                <div className="mt-1 text-xs text-muted-foreground">
                   当前角色：{permissionDialog.roleName}
                 </div>
               </div>
@@ -543,7 +543,7 @@ export default function RoleConfigPage() {
                 {permissionDialog.mode === "edit" && !permissionDialog.fromNewRole && (
                   <button
                     type="button"
-                    className="rounded-md border border-slate-200 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-50"
+                    className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
                     onClick={handleSavePermission}
                   >
                     保存
@@ -553,14 +553,14 @@ export default function RoleConfigPage() {
                   <>
                     <button
                       type="button"
-                      className="rounded-md border border-slate-200 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-50"
+                      className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
                       onClick={handleSavePermission}
                     >
                       保存
                     </button>
                     <button
                       type="button"
-                      className="rounded-md border border-slate-200 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-50"
+                      className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted/50 hover:text-foreground"
                       onClick={() => closePermissionWithToast("添加成功")}
                     >
                       跳过
@@ -569,7 +569,7 @@ export default function RoleConfigPage() {
                 )}
                 <button
                   type="button"
-                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-50"
+                  className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted/50 hover:text-foreground"
                   onClick={() => permissionDialog.fromNewRole ? closePermissionWithToast("添加成功") : closePermissionDialog()}
                 >
                   {permissionDialog.fromNewRole ? "关闭" : "关闭"}
@@ -579,20 +579,20 @@ export default function RoleConfigPage() {
 
             <div className="flex-1 overflow-y-auto px-6 py-5">
               {permissionDialog.roleName ? (
-                <div className="space-y-5">
-                  <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-                    <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50 px-5 py-4">
+                <div className="space-y-4">
+                  <section className="overflow-hidden rounded-lg border border-border bg-background/60">
+                    <div className="flex items-center justify-between border-b border-border bg-muted/30 px-5 py-3.5">
                       <div>
-                        <div className="text-sm font-semibold text-slate-800">{permissionDialog.roleName}</div>
-                        <div className="mt-1 text-xs text-slate-500">
+                        <div className="text-sm font-semibold text-foreground">{permissionDialog.roleName}</div>
+                        <div className="mt-1 text-xs text-muted-foreground">
                           {permissionDialog.mode === "view"
                             ? "当前为只读浏览模式，可展开或收起节点。"
                             : "当前为编辑模式，勾选将即时写入现有权限树。"}
                         </div>
                       </div>
                     </div>
-                    <div className="overflow-hidden rounded-b-2xl">
-                      <div className="p-2">
+                    <div className="overflow-hidden rounded-b-lg">
+                      <div className="p-2 space-y-1.5">
                         {PERMISSION_TREE.map((node) => (
                           <DialogPermissionNodeItem
                             key={`${permissionDialog.roleName}-${node.key}`}
@@ -608,7 +608,7 @@ export default function RoleConfigPage() {
                   </section>
                 </div>
               ) : (
-                <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-8 text-sm text-slate-500">
+                <div className="rounded-lg border border-border bg-muted/30 px-4 py-8 text-sm text-muted-foreground">
                   当前角色暂未接入系统权限树编辑能力。
                 </div>
               )}
@@ -641,10 +641,10 @@ function DialogPermissionNodeItem({
   const hasChildren = Boolean(node.children?.length);
 
   return (
-    <div className={depth === 0 ? "rounded-lg border border-slate-100 bg-slate-50" : ""}>
+    <div className={depth === 0 ? "rounded-md border border-border/70 bg-card/70" : ""}>
       <button
         type="button"
-        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-slate-50"
+        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-foreground hover:bg-muted/40"
         style={{ paddingLeft: `${8 + depth * 16}px` }}
         onClick={() => hasChildren && setExpanded((value) => !value)}
       >
@@ -657,7 +657,7 @@ function DialogPermissionNodeItem({
           disabled={!editable || disabled}
           onChange={() => onToggle(node.key)}
           onClick={(event) => event.stopPropagation()}
-          className="h-4 w-4 rounded border-slate-300"
+          className="h-4 w-4 rounded border-border accent-primary"
         />
         {hasChildren && <span className="w-4 text-slate-400">{expanded ? "▾" : "▸"}</span>}
         {!hasChildren && <span className="w-4" />}

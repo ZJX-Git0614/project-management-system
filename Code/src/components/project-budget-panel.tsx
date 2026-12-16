@@ -637,16 +637,16 @@ const BudgetSummary = ({
   historyControls?: React.ReactNode;
 }) => {
   const kpis = [
-    { label: "合同金额", value: formatAmount(summary.contract), tone: "text-slate-900" },
-    { label: "人力成本", value: formatAmount(summary.manpower), tone: "text-slate-700" },
-    { label: "采购成本", value: formatAmount(summary.purchase), tone: "text-slate-700" },
-    { label: "差旅成本", value: formatAmount(summary.travel), tone: "text-slate-700" },
-    { label: "公摊成本", value: formatAmount(summary.overhead), tone: "text-slate-700" },
-    { label: "审价扣除", value: formatAmount(summary.auditDeduction), tone: "text-slate-700" },
-    { label: "风险预留", value: formatAmount(summary.riskReserve), tone: "text-slate-700" },
-    { label: "成本总计", value: formatAmount(summary.totalCost), tone: "text-orange-700 font-semibold" },
-    { label: "预计利润", value: formatAmount(summary.profit), tone: summary.profit >= 0 ? "text-emerald-700 font-semibold" : "text-red-700 font-semibold" },
-    { label: "利润率", value: formatPercent(summary.profitRate), tone: summary.profit >= 0 ? "text-emerald-700 font-semibold" : "text-red-700 font-semibold" },
+    { label: "合同金额", value: formatAmount(summary.contract), tone: "text-foreground" },
+    { label: "人力成本", value: formatAmount(summary.manpower), tone: "text-foreground/85" },
+    { label: "采购成本", value: formatAmount(summary.purchase), tone: "text-foreground/85" },
+    { label: "差旅成本", value: formatAmount(summary.travel), tone: "text-foreground/85" },
+    { label: "公摊成本", value: formatAmount(summary.overhead), tone: "text-foreground/85" },
+    { label: "审价扣除", value: formatAmount(summary.auditDeduction), tone: "text-foreground/85" },
+    { label: "风险预留", value: formatAmount(summary.riskReserve), tone: "text-foreground/85" },
+    { label: "成本总计", value: formatAmount(summary.totalCost), tone: "text-warning font-semibold" },
+    { label: "预计利润", value: formatAmount(summary.profit), tone: summary.profit >= 0 ? "text-success font-semibold" : "text-destructive font-semibold" },
+    { label: "利润率", value: formatPercent(summary.profitRate), tone: summary.profit >= 0 ? "text-success font-semibold" : "text-destructive font-semibold" },
   ];
 
   return (

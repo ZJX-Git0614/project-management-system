@@ -19,6 +19,7 @@ import {
 import { ProjectStatus } from "@/domain/enums";
 import type { ProjectDocumentFile } from "@/domain/models";
 import { api } from "@/lib/api-client";
+import { subscribeProjectDataChanged } from "@/lib/project-data-events";
 import { PROJECT_DOCUMENT_DIRECTORIES } from "@/lib/project-document-directories";
 import { cn } from "@/lib/utils";
 import { useConfirm } from "@/components/confirm-provider";
@@ -118,6 +119,10 @@ export function ProjectDocumentListPanel({ projectId, projectStatus }: ProjectDo
   useEffect(() => {
     void fetchDocuments();
   }, [fetchDocuments]);
+
+  useEffect(() => subscribeProjectDataChanged(["documents"], projectId, () => {
+    void fetchDocuments();
+  }), [projectId, fetchDocuments]);
 
   const toggleStage = (name: string) => {
     setExpandedStages((current) => {

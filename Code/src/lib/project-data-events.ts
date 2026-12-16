@@ -15,6 +15,7 @@ export type ProjectDataScope =
   | "todo"
   | "collaboration"
   | "approval"
+  | "documents"
   | "deliverables"
   | "procurement";
 
@@ -29,7 +30,8 @@ export const TOOL_SCOPE_MAP: Record<string, ProjectDataScope[]> = {
   "project.status.update": ["project", "approval"],
   "approval.project-status.request": ["project", "approval"],
   "approval.wbs-baseline.request": ["gantt", "approval"],
-  "approval.process": ["approval"],
+  "approval.process": ["approval", "project", "gantt"],
+  "document.revision.save": ["documents"],
   "gantt.task.create": ["gantt"],
   "gantt.task.update": ["gantt"],
   "gantt.task.progress.update": ["gantt", "approval"],

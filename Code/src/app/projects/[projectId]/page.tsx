@@ -153,9 +153,9 @@ const ProjectDetailContent = () => {
 
   return (
     <div className="space-y-4">
-      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-        <div className="text-lg font-semibold">{project.name}</div>
-        <div className="text-xs text-slate-500">
+      <div className="rounded-lg border border-border bg-card p-3">
+        <div className="text-lg font-semibold text-foreground">{project.name}</div>
+        <div className="text-xs text-muted-foreground">
           编号 {project.code || "-"} | 客户 {project.clientName || "-"} | 状态 {PROJECT_STATUS_LABEL[project.status]}
         </div>
       </div>

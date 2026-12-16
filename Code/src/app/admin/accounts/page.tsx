@@ -345,7 +345,7 @@ export default function AccountsPage() {
         onSave={editAccount ? handleUpdate : handleCreate}
       />
       {toastMsg && (
-        <div className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs font-medium shadow-lg animate-in fade-in slide-in-from-bottom-2">
+        <div className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-lg border border-border bg-card px-4 py-2.5 text-xs font-medium text-foreground shadow-[var(--app-shadow-popover)] animate-in fade-in slide-in-from-bottom-2">
           {toastMsg}
         </div>
       )}

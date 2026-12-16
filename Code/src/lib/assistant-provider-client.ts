@@ -5,9 +5,44 @@ const normalizedBaseUrl = (provider: AssistantRuntimeProvider) => {
   return provider.providerType === "OLLAMA" && !base.endsWith("/v1") ? `${base}/v1` : base;
 };
 
+const OPENCODE_SESSION_HEADER = "x-opencode-session";
+const opencodeSessionIds = new Map<string, string>();
+
+/**
+ * OpenCode Go / Zen 网关（opencode.ai）要求请求携带 `x-opencode-session` 用于会话粘性路由，
+ * 缺失时会返回 HTTP 400 `MissingSessionID`。同一条会话链路上保持稳定的 session 值，
+ * 其余 OpenAI 兼容 / Ollama 服务不受影响。
+ */
+export const isOpenCodeGatewayProvider = (provider: Pick<AssistantRuntimeProvider, "baseUrl">) => {
+  try {
+    const hostname = new URL(provider.baseUrl).hostname;
+    return hostname === "opencode.ai" || hostname.endsWith(".opencode.ai");
+  } catch {
+    return false;
+  }
+};
+
+const opencodeSessionIdFor = (provider: AssistantRuntimeProvider) => {
+  const key = `${provider.id}|${provider.baseUrl}|${provider.model}`;
+  const existing = opencodeSessionIds.get(key);
+  if (existing) return existing;
+  const random = typeof globalThis.crypto?.randomUUID === "function"
+    ? globalThis.crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const sessionId = `ceastar-pms-${random}`;
+  opencodeSessionIds.set(key, sessionId);
+  return sessionId;
+};
+
 const headers = (provider: AssistantRuntimeProvider) => ({
   "Content-Type": "application/json",
   ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
+  ...(isOpenCodeGatewayProvider(provider)
+    ? {
+        [OPENCODE_SESSION_HEADER]: opencodeSessionIdFor(provider),
+        "User-Agent": "CeastarPMS-Assistant/1.0",
+      }
+    : {}),
 });
 
 const withTimeout = async <T>(timeoutMs: number, callback: (signal: AbortSignal) => Promise<T>) => {
@@ -242,9 +277,9 @@ const extractContentText = (content: unknown): string => {
 };
 
 /**
- * 合并同一工具调用字段的分片：同时兼容增量分片（delta）与累计式（cumulative）两种上游实现。
+ * 合并工具调用的标识字段（`id`、`name`）：同时兼容增量分片（delta）与重复回传整值。
  */
-const mergeToolFragmentValue = (current: string, next: string | undefined | null) => {
+const mergeToolIdentityFragment = (current: string, next: string | undefined | null) => {
   if (!next) return current;
   if (!current) return next;
   if (next === current) return current;
@@ -253,12 +288,48 @@ const mergeToolFragmentValue = (current: string, next: string | undefined | null
   return current + next;
 };
 
+const isCompleteJsonObject = (value: string) => {
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    return Boolean(parsed) && typeof parsed === "object" && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * 合并工具调用的 `arguments` 分片：
+ * - 增量流式场景（OpenAI / DeepSeek / Ollama）必须无损拼接单字符或嵌套 `{`、重复数字（如 `"1"` + `"1"`）等分片；
+ * - 仅在明显为累计式整串（`next` 以 `current` 开头且严格更长、且 `current` 长度 >= 2 并以 `{` 开头）
+ *   或重复发送同一段完整合法 JSON 对象时去重，避免误吞嵌套 JSON 符号。
+ */
+const mergeToolArgumentsFragment = (current: string, next: string | undefined | null) => {
+  if (!next) return current;
+  if (!current) return next;
+  if (next === current && isCompleteJsonObject(current)) return current;
+  if (
+    current.length >= 2
+    && next.length > current.length
+    && next.startsWith(current)
+    && next.trimStart().startsWith("{")
+  ) {
+    return next;
+  }
+  return current + next;
+};
+
 const normalizeToolCallIndex = (value: unknown, fallback: number) => {
   const numeric = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
   return Number.isInteger(numeric) && numeric >= 0 ? numeric : fallback;
 };
 
-const applyToolCallFragments = (map: Map<number, ToolCallAccumulator>, fragments: unknown) => {
+const applyToolCallFragments = (
+  map: Map<number, ToolCallAccumulator>,
+  fragments: unknown,
+  mode: "delta" | "replace" = "delta",
+) => {
   if (!Array.isArray(fragments)) return;
   fragments.forEach((fragment, position) => {
     if (!fragment || typeof fragment !== "object") return;
@@ -271,13 +342,21 @@ const applyToolCallFragments = (map: Map<number, ToolCallAccumulator>, fragments
     };
     const index = normalizeToolCallIndex(record.index, position);
     const current = map.get(index) ?? { id: "", name: "", argumentsJson: "" };
-    if (typeof record.id === "string") current.id = mergeToolFragmentValue(current.id, record.id);
+    if (typeof record.id === "string") {
+      current.id = mode === "replace" ? record.id : mergeToolIdentityFragment(current.id, record.id);
+    }
     const fn = record.function && typeof record.function === "object" ? record.function : undefined;
     const name = fn?.name ?? record.name;
     const args = fn?.arguments ?? record.arguments;
-    if (typeof name === "string") current.name = mergeToolFragmentValue(current.name, name);
-    if (typeof args === "string") current.argumentsJson = mergeToolFragmentValue(current.argumentsJson, args);
-    else if (args && typeof args === "object") current.argumentsJson = mergeToolFragmentValue(current.argumentsJson, JSON.stringify(args));
+    if (typeof name === "string") {
+      current.name = mode === "replace" ? name : mergeToolIdentityFragment(current.name, name);
+    }
+    if (typeof args === "string") {
+      current.argumentsJson = mode === "replace" ? args : mergeToolArgumentsFragment(current.argumentsJson, args);
+    } else if (args && typeof args === "object") {
+      const serialized = JSON.stringify(args);
+      current.argumentsJson = mode === "replace" ? serialized : mergeToolArgumentsFragment(current.argumentsJson, serialized);
+    }
     map.set(index, current);
   });
 };
@@ -288,7 +367,7 @@ const applyMessageToolCalls = (map: Map<number, ToolCallAccumulator>, raw: unkno
     if (!item || typeof item !== "object") return item;
     const record = item as { index?: unknown };
     return { ...record, index: normalizeToolCallIndex(record.index, position) };
-  }));
+  }), "replace");
 };
 
 const finalizeToolCalls = (map: Map<number, ToolCallAccumulator>): ProviderToolCall[] => (

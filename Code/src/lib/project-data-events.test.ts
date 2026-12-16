@@ -46,7 +46,8 @@ describe("scopesForAssistantTool", () => {
     expect(scopesForAssistantTool("weekly.item.delete")).toEqual(["weekly-items", "risk-register"]);
     expect(scopesForAssistantTool("approval.project-status.request")).toEqual(["project", "approval"]);
     expect(scopesForAssistantTool("approval.wbs-baseline.request")).toEqual(["gantt", "approval"]);
-    expect(scopesForAssistantTool("approval.process")).toEqual(["approval"]);
+    expect(scopesForAssistantTool("approval.process")).toEqual(["approval", "project", "gantt"]);
+    expect(scopesForAssistantTool("document.revision.save")).toEqual(["documents"]);
     expect(scopesForAssistantTool("collaboration.message")).toEqual(["collaboration", "todo"]);
     expect(scopesForAssistantTool("gantt.depth.prune")).toEqual(["gantt", "weekly-items"]);
   });

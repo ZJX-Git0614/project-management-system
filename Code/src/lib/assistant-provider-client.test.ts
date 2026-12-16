@@ -4,8 +4,10 @@ import {
   callAssistantProviderWithTools,
   consumeAssistantProviderStream,
   consumeAssistantProviderToolStream,
+  isOpenCodeGatewayProvider,
   parseAssistantProviderFallbackToolCalls,
   buildAssistantProviderJsonFallbackInstruction,
+  testAssistantProviderConnection,
   type ProviderToolSchema,
 } from "@/lib/assistant-provider-client";
 
@@ -90,6 +92,29 @@ describe("assistant provider native tool calling", () => {
       { id: "call_a", name: "read.gantt.tasks", argumentsJson: '{"limit":10}' },
       { id: "call_b", name: "read.risks.query", argumentsJson: '{"level":"高"}' },
     ]);
+  });
+
+  it("preserves nested braces and repeated single-character tokens in streamed tool arguments", async () => {
+    const response = sseResponse([
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_nested","type":"function","function":{"name":"risk.create.batch","arguments":"{\\"items\\":["}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{"}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"title\\":\\"联调延迟\\",\\"score\\":"}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1"}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1"}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":",\\"note\\":"}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\""}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\""}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}]}"}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+      "data: [DONE]\n\n",
+    ]);
+
+    const result = await consumeAssistantProviderToolStream(response);
+
+    expect(result.toolCalls).toHaveLength(1);
+    expect(JSON.parse(result.toolCalls[0].argumentsJson)).toEqual({
+      items: [{ title: "联调延迟", score: 11, note: "" }],
+    });
   });
 
   it("supports cumulative argument fragments and non-streaming message.tool_calls", async () => {
@@ -373,5 +398,61 @@ describe("assistant provider JSON fallback tool protocol", () => {
       signal: controller.signal,
     })).rejects.toMatchObject({ name: "AbortError" });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("OpenCode gateway session header", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const openCodeProvider = {
+    ...testProvider,
+    id: "opencode-go",
+    name: "opencode",
+    baseUrl: "https://opencode.ai/zen/go/v1",
+    model: "deepseek-v4.1-flash",
+  };
+
+  it("recognizes only opencode.ai gateways", () => {
+    expect(isOpenCodeGatewayProvider({ baseUrl: "https://opencode.ai/zen/go/v1" })).toBe(true);
+    expect(isOpenCodeGatewayProvider({ baseUrl: "https://api.opencode.ai/v1" })).toBe(true);
+    expect(isOpenCodeGatewayProvider({ baseUrl: "https://api.deepseek.com/v1" })).toBe(false);
+    expect(isOpenCodeGatewayProvider({ baseUrl: "not-a-url" })).toBe(false);
+  });
+
+  it("sends a stable x-opencode-session header when testing an OpenCode provider", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({
+      choices: [{ message: { content: "OK" } }],
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const first = await testAssistantProviderConnection(openCodeProvider);
+    const second = await testAssistantProviderConnection(openCodeProvider);
+
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    const firstHeaders = (fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].headers as Record<string, string>;
+    const secondHeaders = (fetchMock.mock.calls[1] as unknown as [string, RequestInit])[1].headers as Record<string, string>;
+    expect(firstHeaders["x-opencode-session"]).toMatch(/^ceastar-pms-/);
+    expect(secondHeaders["x-opencode-session"]).toBe(firstHeaders["x-opencode-session"]);
+    expect(firstHeaders["User-Agent"]).toBe("CeastarPMS-Assistant/1.0");
+    expect(firstHeaders.Authorization).toBe("Bearer sk-test");
+    expect((fetchMock.mock.calls[0] as unknown as [string])[0]).toBe("https://opencode.ai/zen/go/v1/chat/completions");
+  });
+
+  it("does not leak the OpenCode session header to other OpenAI-compatible providers", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({
+      choices: [{ message: { content: "OK" } }],
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await testAssistantProviderConnection(testProvider);
+
+    expect(result.ok).toBe(true);
+    const requestHeaders = (fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].headers as Record<string, string>;
+    expect(requestHeaders["x-opencode-session"]).toBeUndefined();
+    expect(requestHeaders["User-Agent"]).toBeUndefined();
+    expect(requestHeaders.Authorization).toBe("Bearer sk-test");
   });
 });
